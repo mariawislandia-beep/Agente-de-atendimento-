@@ -1,0 +1,1228 @@
+// MS — backend de produção na Vercel (função serverless).
+//
+// Por que este arquivo existe: a interface da MS publicada na Vercel era
+// só arquivos estáticos — o POST ./actions voltava 405 e NENHUM login
+// funcionava naquele endereço. O servidor de ações original roda só no
+// ambiente do artefato (Bun + SQLite local), que não existe na Vercel.
+// Esta função é o mesmo backend, reescrito para Node sem dependências,
+// falando o mesmo protocolo do cliente (@hatch/space-sdk):
+//   pedido:  POST /actions  { action, args, actionCallId }
+//   sucesso: HTTP 200 { data: {...} }
+//   erro da ação: HTTP 400 { error: "mensagem curta em português" }
+// O cliente exibe a mensagem do erro como ela vem do servidor.
+//
+// Banco de dados: um documento JSON guardado num Blob privado da Vercel
+// (store "ms-maria-wislandia-db", BLOB_READ_WRITE_TOKEN é variável de
+// ambiente do projeto — nunca aparece neste arquivo). O JSON contém todas
+// as tabelas (clínicas, donos, serviços, planos, pacientes, consultas,
+// faturamento, reativação e lembretes) com contadores de id. Cada pedido
+// lê o documento inteiro e cada escrita regrava o documento inteiro —
+// volume pequeno (poucas clínicas), operação rápida e sem custo relevante.
+// Senhas: só o HASH PBKDF2 (100 mil iterações, sal por conta) fica
+// gravado; a senha em texto nunca é gravada, nem aparece em log nenhum.
+//
+// Para testes locais: defina MS_DB_FILE=/caminho/ms-db.json e o banco
+// passa a ser esse arquivo local, sem tocar no Blob de produção.
+
+const BLOB_API = "https://blob.vercel-storage.com";
+const DB_PATHNAME = "ms-db.json";
+
+const TABLE_NAMES = [
+  "clinics",
+  "owners",
+  "services",
+  "clinicPlans",
+  "patients",
+  "appointments",
+  "revenueEntries",
+  "outreach",
+  "reminders",
+];
+
+function emptyDb() {
+  const db = { version: 1, seq: {}, updatedAt: Date.now() };
+  for (const t of TABLE_NAMES) {
+    db[t] = [];
+    db.seq[t] = 1;
+  }
+  // Donos da MS (Maria e Samuel, 50% cada). E-mail e senha ficam VAZIOS
+  // até serem definidos — a senha é definida pela própria dona (formulário
+  // "Definir acesso dos donos" na página de login) ou pela ação
+  // setOwnerAccess, que grava só o hash. Nenhum e-mail ou senha de dono
+  // aparece neste arquivo.
+  db.owners = [
+    { id: 1, name: "Maria", sharePercent: 50, email: "", passwordHash: "", createdAt: Date.now() },
+    { id: 2, name: "Samuel", sharePercent: 50, email: "", passwordHash: "", createdAt: Date.now() },
+  ];
+  db.seq.owners = 3;
+  return db;
+}
+
+function cloneDb(db) {
+  return JSON.parse(JSON.stringify(db));
+}
+
+function normalizeDb(raw) {
+  const db = emptyDb();
+  if (!raw || typeof raw !== "object") return db;
+  for (const t of TABLE_NAMES) {
+    if (Array.isArray(raw[t])) db[t] = raw[t];
+  }
+  if (raw.seq && typeof raw.seq === "object") {
+    for (const t of TABLE_NAMES) {
+      const n = Number(raw.seq[t]);
+      if (Number.isFinite(n) && n > 0) db.seq[t] = Math.floor(n);
+    }
+  }
+  // Garante que os dois donos existam mesmo num banco antigo.
+  for (const seed of emptyDb().owners) {
+    if (!db.owners.some((o) => o.name.toLowerCase() === seed.name.toLowerCase())) {
+      db.owners.push({ ...seed, id: db.seq.owners++ });
+    }
+  }
+  return db;
+}
+
+// URL do documento no Blob. Depois do primeiro PUT o Blob devolve a URL;
+// ela também pode vir da variável de ambiente MS_DB_BLOB_URL.
+let cachedDbUrl = process.env.MS_DB_BLOB_URL || "";
+
+async function blobListUrl() {
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
+  const res = await fetch(
+    `${BLOB_API}/?prefix=${encodeURIComponent(DB_PATHNAME)}&limit=1`,
+    { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) },
+  );
+  if (!res.ok) return "";
+  const body = await res.json().catch(() => null);
+  const first = body && Array.isArray(body.blobs) ? body.blobs[0] : null;
+  return first && typeof first.url === "string" ? first.url : "";
+}
+
+async function loadDb() {
+  // Testes locais: arquivo JSON.
+  if (process.env.MS_DB_FILE) {
+    const fs = await import("node:fs/promises");
+    try {
+      const text = await fs.readFile(process.env.MS_DB_FILE, "utf8");
+      return normalizeDb(JSON.parse(text));
+    } catch {
+      return emptyDb();
+    }
+  }
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
+  if (!token) {
+    throw new Error("Banco de dados da MS não configurado no servidor. Tente de novo em instantes.");
+  }
+  let url = cachedDbUrl;
+  if (!url) url = await blobListUrl();
+  if (!url) return emptyDb();
+  cachedDbUrl = url;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 404) return emptyDb();
+  if (!res.ok) {
+    throw new Error("Não foi possível ler o banco de dados da MS agora. Tente de novo em instantes.");
+  }
+  const text = await res.text();
+  try {
+    return normalizeDb(JSON.parse(text));
+  } catch {
+    throw new Error("Banco de dados da MS inválido. Fale com a equipe da MS.");
+  }
+}
+
+async function saveDb(db) {
+  db.updatedAt = Date.now();
+  const text = JSON.stringify(db);
+  if (process.env.MS_DB_FILE) {
+    const fs = await import("node:fs/promises");
+    await fs.writeFile(process.env.MS_DB_FILE, text, "utf8");
+    return;
+  }
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
+  if (!token) {
+    throw new Error("Banco de dados da MS não configurado no servidor. Tente de novo em instantes.");
+  }
+  const res = await fetch(`${BLOB_API}/${DB_PATHNAME}`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      "x-vercel-blob-add-random-suffix": "0",
+    },
+    body: text,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error("Não foi possível gravar no banco de dados da MS agora. Tente de novo em instantes.");
+  }
+  const body = await res.json().catch(() => null);
+  if (body && typeof body.url === "string" && body.url) cachedDbUrl = body.url;
+}
+
+// Fila por instância: evita duas escritas concorrentes na mesma instância
+// lerem o mesmo documento e uma sobrescrever a outra.
+let writeQueue = Promise.resolve();
+function withWriteLock(fn) {
+  const run = writeQueue.then(fn, fn);
+  writeQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function withDb(mutator) {
+  return withWriteLock(async () => {
+    const db = await loadDb();
+    const result = await mutator(db);
+    await saveDb(db);
+    return result;
+  });
+}
+
+async function readDb() {
+  return loadDb();
+}
+
+// --- validação (mesmas mensagens do backend original) -------------------
+function err(msg) {
+  return new Error(msg);
+}
+function reqStr(v, { min = 0, max = 400, label = "campo" } = {}) {
+  const s = typeof v === "string" ? v.trim() : "";
+  if (s.length < min) throw err(`Informe ${label}.`);
+  if (s.length > max) throw err(`${label} muito longo.`);
+  return s;
+}
+function optStr(v, max = 400) {
+  const s = typeof v === "string" ? v.trim() : "";
+  if (s.length > max) throw err("Campo muito longo.");
+  return s;
+}
+function reqInt(v, { min = 0, max = 100000000, label = "valor" } = {}) {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < min || n > max) throw err(`${label} inválido.`);
+  return n;
+}
+function reqId(v, label = "id") {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) throw err(`${label} inválido.`);
+  return n;
+}
+function reqEnum(v, values, label = "opção") {
+  if (!values.includes(v)) throw err(`${label} inválida.`);
+  return v;
+}
+function reqEmail(v) {
+  const s = reqStr(v, { min: 3, max: 160, label: "o e-mail" });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) throw err("Informe um e-mail válido.");
+  return s;
+}
+
+// --- senhas: PBKDF2, mesmo formato do backend original ------------------
+// "pbkdf2$<iterações>$<sal base64>$<hash base64>" — só o hash é gravado.
+const PBKDF2_ITERATIONS = 100000;
+
+function bytesToB64(bytes) {
+  return Buffer.from(bytes).toString("base64");
+}
+function b64ToBytes(b64) {
+  return new Uint8Array(Buffer.from(b64, "base64"));
+}
+
+async function hashPassword(password) {
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToB64(salt)}$${bytesToB64(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password, stored) {
+  const parts = String(stored || "").split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations <= 0) return false;
+  const salt = b64ToBytes(parts[2] || "");
+  const expected = parts[3] || "";
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    key,
+    256,
+  );
+  const actual = bytesToB64(new Uint8Array(bits));
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
+// --- helpers de dados ----------------------------------------------------
+function iso(ms) {
+  return ms ? new Date(ms).toISOString() : null;
+}
+function brl(cents) {
+  return (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+function formatHours(hoursJson) {
+  try {
+    const parsed = JSON.parse(hoursJson);
+    if (!Array.isArray(parsed) || parsed.length === 0) return "Não informado.";
+    return parsed
+      .map((h) => (h.closed ? `${h.day || ""}: fechado` : `${h.day || ""}: ${h.open || ""} às ${h.close || ""}`))
+      .join("; ");
+  } catch {
+    return "Não informado.";
+  }
+}
+function nextId(db, table) {
+  const id = db.seq[table] || 1;
+  db.seq[table] = id + 1;
+  return id;
+}
+function insertRow(db, table, values) {
+  const row = { id: nextId(db, table), createdAt: Date.now(), ...values };
+  db[table].push(row);
+  return row;
+}
+function findClinic(db, clinicId) {
+  const clinic = db.clinics.find((c) => c.id === clinicId);
+  if (!clinic) throw err("Clínica não encontrada.");
+  return clinic;
+}
+function findInClinic(db, table, clinicId, id, notFoundMsg) {
+  const row = db[table].find((r) => r.id === id && r.clinicId === clinicId);
+  if (!row) throw err(notFoundMsg);
+  return row;
+}
+function toClinic(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    ownerName: row.ownerName || "",
+    email: row.email || "",
+    phone: row.phone || "",
+    specialty: row.specialty || "",
+    city: row.city || "",
+    websiteUrl: row.websiteUrl || "",
+    status: row.status,
+    planName: row.planName || "MS Mensal",
+    monthlyPriceCents: row.monthlyPriceCents ?? 7500,
+    lifetime: row.lifetime === 1,
+    stripeStatus: row.stripeStatus || "a_conectar",
+    stripeCustomerId: row.stripeCustomerId ?? null,
+    attendantName: row.attendantName || "Maria",
+    knowledge: row.knowledge || "",
+    rules: row.rules || "",
+    hoursJson: row.hoursJson || "[]",
+    whatsappConnected: row.whatsappStatus === "conectado" && (row.kapsoApiToken || "").trim().length > 0,
+    whatsappNumber: row.whatsappNumber || "",
+    kapsoTokenPreview: (row.kapsoApiToken || "").trim()
+      ? `••••••••${row.kapsoApiToken.trim().slice(-4)}`
+      : "",
+    whatsappConnectedAt: iso(row.whatsappConnectedAt),
+    createdAt: iso(row.createdAt),
+  };
+}
+function newClinicDefaults() {
+  return {
+    ownerName: "",
+    email: "",
+    phone: "",
+    specialty: "",
+    city: "",
+    websiteUrl: "",
+    status: "trial",
+    planName: "MS Mensal",
+    monthlyPriceCents: 7500,
+    lifetime: 0,
+    stripeStatus: "a_conectar",
+    stripeCustomerId: null,
+    passwordHash: "",
+    attendantName: "Maria",
+    knowledge: "",
+    rules: "",
+    hoursJson: "[]",
+    kapsoApiToken: "",
+    whatsappStatus: "nao_conectado",
+    whatsappNumber: "",
+    whatsappConnectedAt: null,
+  };
+}
+function ensureReminders(db, clinicId) {
+  const now = Date.now();
+  const upcoming = db.appointments.filter((a) => a.clinicId === clinicId);
+  const existing = db.reminders.filter((r) => r.clinicId === clinicId);
+  const have = new Set(existing.map((r) => `${r.appointmentId}:${r.kind}`));
+  for (const appt of upcoming) {
+    if (appt.status === "concluido" || appt.status === "cancelado") continue;
+    const start = appt.startsAt;
+    if (start <= now) continue;
+    for (const k of [
+      { kind: "24h", due: start - 24 * 60 * 60 * 1000 },
+      { kind: "1h", due: start - 60 * 60 * 1000 },
+    ]) {
+      if (k.due <= now && !have.has(`${appt.id}:${k.kind}`)) {
+        insertRow(db, "reminders", {
+          clinicId,
+          appointmentId: appt.id,
+          kind: k.kind,
+          dueAt: k.due,
+          status: "pendente",
+        });
+      }
+    }
+  }
+}
+
+// --- IA (agente de atendimento / reativação) ------------------------------
+// Usa o Vercel AI Gateway quando AI_GATEWAY_API_KEY estiver configurada no
+// projeto; sem ela, responde com as regras do painel (sem inventar nada).
+async function aiComplete(system, user) {
+  const key = process.env.AI_GATEWAY_API_KEY;
+  if (key) {
+    try {
+      const res = await fetch("https://ai-gateway.vercel.sh/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          model: "openai/gpt-4o-mini",
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+          response_format: { type: "json_object" },
+        }),
+        signal: AbortSignal.timeout(9000),
+      });
+      if (res.ok) {
+        const body = await res.json();
+        const content = body?.choices?.[0]?.message?.content || "";
+        try {
+          const parsed = JSON.parse(content);
+          const text = parsed.reply || parsed.message || "";
+          if (typeof text === "string" && text.trim()) return text.trim();
+        } catch {
+          if (content.trim()) return content.trim();
+        }
+      }
+    } catch {
+      // Cai para a resposta com as regras do painel, sem inventar nada.
+    }
+  }
+  return null;
+}
+
+// --- ações ---------------------------------------------------------------
+// Cada ação recebe (db, args) e devolve o `data` da resposta. Ações de
+// leitura usam readDb(); ações de escrita usam withDb() (lê, aplica e
+// grava o documento). Erros lançados viram HTTP 400 { error }.
+
+const Actions = {
+  ping: {
+    read: true,
+    async handler(db) {
+      return {
+        ok: true,
+        store: process.env.MS_DB_FILE ? "arquivo-local" : "vercel-blob",
+        clinics: db.clinics.length,
+        owners: db.owners.length,
+        version: db.version || 1,
+      };
+    },
+  },
+
+  listClinics: {
+    read: true,
+    async handler(db) {
+      const clinics = [];
+      for (const row of [...db.clinics].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))) {
+        const pats = db.patients.filter((p) => p.clinicId === row.id);
+        const rev = db.revenueEntries.filter((r) => r.clinicId === row.id);
+        const appts = db.appointments.filter((a) => a.clinicId === row.id);
+        clinics.push({
+          ...toClinic(row),
+          patientsActive: pats.filter((p) => p.status === "ativo").length,
+          patientsTotal: pats.length,
+          revenueCents: rev.reduce((s, r) => s + r.amountCents, 0),
+          upcomingAppointments: appts.filter(
+            (a) => a.startsAt >= Date.now() && a.status !== "cancelado" && a.status !== "concluido",
+          ).length,
+        });
+      }
+      return { clinics };
+    },
+  },
+
+  createClinic: {
+    async handler(db, args) {
+      const name = reqStr(args.name, { min: 1, max: 120, label: "o nome da clínica" });
+      const passwordHash = args.password ? await hashPassword(String(args.password)) : "";
+      const row = insertRow(db, "clinics", {
+        ...newClinicDefaults(),
+        name,
+        ownerName: optStr(args.ownerName, 120),
+        email: optStr(args.email, 160),
+        phone: optStr(args.phone, 40),
+        specialty: optStr(args.specialty, 80),
+        city: optStr(args.city, 80),
+        websiteUrl: optStr(args.websiteUrl, 400),
+        passwordHash,
+      });
+      return { id: row.id };
+    },
+  },
+
+  registerClinic: {
+    async handler(db, args) {
+      const name = reqStr(args.name, { min: 1, max: 120, label: "o nome da clínica" });
+      const email = reqEmail(args.email);
+      const password = String(args.password || "");
+      if (password.length < 6) throw err("A senha precisa ter pelo menos 6 caracteres.");
+      if (password.length > 120) throw err("Senha muito longa.");
+      const clash = db.clinics.find(
+        (c) => (c.email || "").trim() !== "" && (c.email || "").trim().toLowerCase() === email.toLowerCase(),
+      );
+      if (clash) {
+        throw err("Este e-mail já está cadastrado. Use a aba Entrar para acessar a sua conta.");
+      }
+      // O e-mail não pode ser o de um dono: o acesso dos donos é separado.
+      const ownerClash = db.owners.find(
+        (o) => (o.email || "").trim() !== "" && (o.email || "").trim().toLowerCase() === email.toLowerCase(),
+      );
+      if (ownerClash) {
+        throw err("Este e-mail é do acesso dos donos da MS. Cadastre a clínica com outro e-mail.");
+      }
+      const passwordHash = await hashPassword(password);
+      const row = insertRow(db, "clinics", {
+        ...newClinicDefaults(),
+        name,
+        ownerName: optStr(args.ownerName, 120),
+        email,
+        phone: optStr(args.phone, 40),
+        passwordHash,
+      });
+      return { id: row.id, name: row.name };
+    },
+  },
+
+  loginClinic: {
+    read: true,
+    async handler(db, args) {
+      const email = reqStr(args.email, { min: 3, max: 160, label: "o e-mail" }).toLowerCase();
+      const password = String(args.password || "");
+      if (!password) throw err("Informe a sua senha.");
+      // O e-mail é de um dono? Então não é login de clínica: orienta a
+      // pessoa para o acesso dos donos, na mesma página de login, em vez
+      // de um erro genérico.
+      const owner = db.owners.find(
+        (o) => (o.email || "").trim() !== "" && (o.email || "").trim().toLowerCase() === email,
+      );
+      if (owner) {
+        throw err(
+          "Este e-mail é do acesso dos donos da MS, não de uma clínica. Use o acesso dos donos nesta mesma página, logo abaixo do formulário.",
+        );
+      }
+      const clinic = db.clinics.find(
+        (c) => (c.email || "").trim() !== "" && (c.email || "").trim().toLowerCase() === email,
+      );
+      if (!clinic) throw err("E-mail ou senha incorretos. Confira e tente de novo.");
+      if (clinic.status === "bloqueada") {
+        throw err("Esta clínica está bloqueada no momento. Fale com a equipe da MS para regularizar o acesso.");
+      }
+      if (clinic.passwordHash) {
+        const valid = await verifyPassword(password, clinic.passwordHash);
+        if (!valid) throw err("E-mail ou senha incorretos. Confira e tente de novo.");
+        return { ok: true, clinic: { id: clinic.id, name: clinic.name } };
+      }
+      // Clínica cadastrada antes das senhas: o primeiro login define a senha.
+      // (Precisa gravar: esta ação é de leitura, então grava direto aqui.)
+      if (password.length < 6) {
+        throw err("Esta é a sua primeira entrada: crie uma senha com pelo menos 6 caracteres.");
+      }
+      const hash = await hashPassword(password);
+      await withDb(async (wdb) => {
+        const row = wdb.clinics.find((c) => c.id === clinic.id);
+        if (row) row.passwordHash = hash;
+        return { ok: true };
+      });
+      return { ok: true, clinic: { id: clinic.id, name: clinic.name } };
+    },
+  },
+
+  updateClinic: {
+    async handler(db, args) {
+      const clinicId = reqId(args.clinicId, "clínica");
+      const clinic = findClinic(db, clinicId);
+      clinic.name = reqStr(args.name, { min: 1, max: 120, label: "o nome da clínica" });
+      clinic.ownerName = optStr(args.ownerName, 120);
+      clinic.email = optStr(args.email, 160);
+      clinic.phone = optStr(args.phone, 40);
+      clinic.specialty = optStr(args.specialty, 80);
+      clinic.city = optStr(args.city, 80);
+      clinic.websiteUrl = optStr(args.websiteUrl, 400);
+      clinic.attendantName = reqStr(args.attendantName || "Maria", { min: 1, max: 60, label: "o nome da atendente" });
+      clinic.knowledge = optStr(args.knowledge, 8000);
+      clinic.rules = optStr(args.rules, 8000);
+      clinic.hoursJson = optStr(args.hoursJson, 4000) || "[]";
+      return { ok: true };
+    },
+  },
+
+  connectWhatsApp: {
+    async handler(db, args) {
+      const clinicId = reqId(args.clinicId, "clínica");
+      const clinic = findClinic(db, clinicId);
+      const kapsoToken = reqStr(args.kapsoToken, { min: 8, max: 600, label: "o token completo da Kapso (chave de API)" });
+      const whatsappNumber = optStr(args.whatsappNumber, 40);
+      const others = db.clinics.filter((c) => c.whatsappStatus === "conectado" && c.id !== clinicId);
+      if (others.some((c) => (c.kapsoApiToken || "").trim() === kapsoToken)) {
+        throw err("Este token já está conectado em outra clínica. Cada clínica precisa da sua conta exclusiva na Kapso, com o seu próprio token.");
+      }
+      if (whatsappNumber && others.some((c) => (c.whatsappNumber || "").trim() !== "" && (c.whatsappNumber || "").trim() === whatsappNumber)) {
+        throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
+      }
+      const digitsOnly = (v) => String(v || "").replace(/\D/g, "");
+      let kapsoRes;
+      try {
+        kapsoRes = await fetch("https://api.kapso.ai/platform/v1/whatsapp/phone_numbers", {
+          method: "GET",
+          headers: { "X-API-Key": kapsoToken, Accept: "application/json" },
+          signal: AbortSignal.timeout(8000),
+        });
+      } catch {
+        throw err("Não foi possível falar com a Kapso agora para validar o token. O WhatsApp continua não conectado — confira sua conexão e tente de novo em instantes.");
+      }
+      if (kapsoRes.status === 401 || kapsoRes.status === 403) {
+        throw err("Token inválido: a Kapso não reconheceu esta chave de API. O WhatsApp continua não conectado. Confira se você copiou o token inteiro da chave criada em Integrations → API keys, na conta exclusiva desta clínica, e tente de novo.");
+      }
+      if (!kapsoRes.ok) {
+        throw err(`A Kapso não confirmou a conexão agora (resposta ${kapsoRes.status}). O WhatsApp continua não conectado — tente de novo em instantes.`);
+      }
+      let kapsoBody;
+      try {
+        kapsoBody = await kapsoRes.json();
+      } catch {
+        throw err("A Kapso respondeu de um jeito inesperado e não confirmou a conexão. O WhatsApp continua não conectado — tente de novo em instantes.");
+      }
+      const kapsoNumbers = [];
+      const rawList = kapsoBody && typeof kapsoBody === "object" ? kapsoBody.data : undefined;
+      if (Array.isArray(rawList)) {
+        for (const item of rawList) {
+          if (!item || typeof item !== "object") continue;
+          const normalized = typeof item.display_phone_number_normalized === "string" ? digitsOnly(item.display_phone_number_normalized) : "";
+          const display = typeof item.display_phone_number === "string" ? item.display_phone_number : "";
+          if (normalized || display) kapsoNumbers.push({ display, normalized: normalized || digitsOnly(display) });
+        }
+      }
+      if (kapsoNumbers.length === 0) {
+        throw err("O token foi aceito pela Kapso, mas ainda não há nenhum número de WhatsApp conectado nesta conta. Conecte primeiro o número desta clínica lá na Kapso (Connected numbers → Connect new number) e depois cole o token aqui de novo. O WhatsApp continua não conectado.");
+      }
+      const typedDigits = digitsOnly(whatsappNumber);
+      let confirmedNumber = "";
+      if (typedDigits) {
+        const match = kapsoNumbers.find(
+          (n) =>
+            n.normalized === typedDigits ||
+            (typedDigits.length >= 8 && n.normalized.endsWith(typedDigits)) ||
+            (n.normalized.length >= 8 && typedDigits.endsWith(n.normalized)),
+        );
+        if (!match) {
+          throw err(`Este número não aparece conectado na conta da Kapso deste token. A Kapso confirmou outro número nesta conta: ${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}. Confira o número conectado lá na Kapso e tente de novo — o WhatsApp continua não conectado.`);
+        }
+        confirmedNumber = match.display || whatsappNumber;
+      } else if (kapsoNumbers.length === 1) {
+        confirmedNumber = kapsoNumbers[0].display || kapsoNumbers[0].normalized;
+      } else {
+        throw err(`Esta conta da Kapso tem mais de um número conectado (${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}). Informe no campo o número que é desta clínica, para a MS conectar o número certo.`);
+      }
+      const confirmedDigits = digitsOnly(confirmedNumber);
+      if (confirmedDigits && others.some((c) => digitsOnly(c.whatsappNumber) !== "" && digitsOnly(c.whatsappNumber) === confirmedDigits)) {
+        throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
+      }
+      clinic.kapsoApiToken = kapsoToken;
+      clinic.whatsappStatus = "conectado";
+      clinic.whatsappNumber = confirmedNumber;
+      clinic.whatsappConnectedAt = Date.now();
+      return { ok: true };
+    },
+  },
+
+  disconnectWhatsApp: {
+    async handler(db, args) {
+      const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+      clinic.kapsoApiToken = "";
+      clinic.whatsappStatus = "nao_conectado";
+      clinic.whatsappNumber = "";
+      clinic.whatsappConnectedAt = null;
+      return { ok: true };
+    },
+  },
+
+  setClinicStatus: {
+    async handler(db, args) {
+      const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+      clinic.status = reqEnum(args.status, ["trial", "ativa", "bloqueada"], "status");
+      return { ok: true };
+    },
+  },
+
+  setClinicBilling: {
+    async handler(db, args) {
+      const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+      clinic.planName = reqStr(args.planName, { min: 1, max: 80, label: "o nome do plano" });
+      clinic.monthlyPriceCents = reqInt(args.monthlyPriceCents, { min: 0, label: "mensalidade" });
+      clinic.lifetime = args.lifetime ? 1 : 0;
+      return { ok: true };
+    },
+  },
+
+  getOwners: {
+    read: true,
+    async handler(db) {
+      const rows = [...db.owners].sort((a, b) => a.id - b.id);
+      const paying = db.clinics.filter((c) => c.status === "ativa" && c.lifetime !== 1);
+      const mrr = paying.reduce((s, c) => s + (c.monthlyPriceCents || 0), 0);
+      let assigned = 0;
+      const owners = rows.map((o, i) => {
+        const share = i === rows.length - 1 ? mrr - assigned : Math.round((mrr * o.sharePercent) / 100);
+        assigned += share;
+        return {
+          id: o.id,
+          name: o.name,
+          sharePercent: o.sharePercent,
+          monthlyShareCents: share,
+          // O cliente usa estes dois campos para saber se o acesso dos
+          // donos já foi definido (e-mail + senha) ou se precisa mostrar
+          // o formulário de definição do acesso.
+          hasAccess: (o.email || "").trim() !== "" && (o.passwordHash || "").trim() !== "",
+        };
+      });
+      return {
+        owners,
+        monthlyRevenueCents: mrr,
+        payingClinics: paying.length,
+        needsSetup: owners.some((o) => !o.hasAccess),
+      };
+    },
+  },
+
+  setOwnerAccess: {
+    async handler(db, args) {
+      const owners = args.owners;
+      if (!Array.isArray(owners) || owners.length < 1 || owners.length > 4) {
+        throw err("Informe os donos para definir o acesso.");
+      }
+      for (const o of owners) {
+        const name = reqStr(o.name, { min: 1, max: 80, label: "o nome do dono" });
+        const email = reqEmail(o.email);
+        const password = String(o.password || "");
+        if (password.length < 4 || password.length > 120) throw err("A senha do dono precisa ter de 4 a 120 caracteres.");
+        const hash = await hashPassword(password);
+        const existing = db.owners.find((r) => r.name.trim().toLowerCase() === name.toLowerCase());
+        if (existing) {
+          existing.email = email;
+          existing.passwordHash = hash;
+        } else {
+          insertRow(db, "owners", { name, sharePercent: 50, email, passwordHash: hash });
+        }
+      }
+      return { ok: true };
+    },
+  },
+
+  loginAdmin: {
+    read: true,
+    async handler(db, args) {
+      const email = reqStr(args.email, { min: 3, max: 160, label: "o e-mail" }).toLowerCase();
+      const password = String(args.password || "");
+      if (!password) throw err("Informe a sua senha.");
+      const owner = db.owners.find(
+        (r) => (r.email || "").trim() !== "" && (r.email || "").trim().toLowerCase() === email,
+      );
+      if (!owner) throw err("E-mail ou senha incorretos. Confira e tente de novo.");
+      if (!owner.passwordHash) {
+        throw err("O acesso dos donos ainda não foi definido. Use a opção de definir o acesso nesta mesma página.");
+      }
+      const valid = await verifyPassword(password, owner.passwordHash);
+      if (!valid) throw err("E-mail ou senha incorretos. Confira e tente de novo.");
+      return { ok: true, owner: { id: owner.id, name: owner.name, sharePercent: owner.sharePercent } };
+    },
+  },
+
+  deleteClinic: {
+    async handler(db, args) {
+      const clinicId = reqId(args.clinicId, "clínica");
+      findClinic(db, clinicId);
+      for (const t of ["services", "clinicPlans", "patients", "appointments", "revenueEntries", "outreach", "reminders"]) {
+        db[t] = db[t].filter((r) => r.clinicId !== clinicId);
+      }
+      db.clinics = db.clinics.filter((c) => c.id !== clinicId);
+      return { ok: true };
+    },
+  },
+};
+
+Actions.getClinicPanel = {
+  read: true,
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const clinic = findClinic(db, clinicId);
+    const remindersBefore = db.reminders.length;
+    ensureReminders(db, clinicId);
+    // ensureReminders pode ter criado lembretes: grava só se mudou algo.
+    if (db.reminders.length !== remindersBefore) await saveDb(db);
+    const services = db.services.filter((s) => s.clinicId === clinicId).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    const plans = db.clinicPlans.filter((p) => p.clinicId === clinicId).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    const patients = db.patients.filter((p) => p.clinicId === clinicId).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    const appointments = db.appointments.filter((a) => a.clinicId === clinicId).sort((a, b) => a.startsAt - b.startsAt);
+    const revenue = [...db.revenueEntries.filter((r) => r.clinicId === clinicId)].sort((a, b) => b.id - a.id);
+    const outreachRows = [...db.outreach.filter((o) => o.clinicId === clinicId)].sort((a, b) => b.id - a.id);
+    const reminderRows = [...db.reminders.filter((r) => r.clinicId === clinicId)].sort((a, b) => (b.dueAt || 0) - (a.dueAt || 0));
+    const patientName = new Map(patients.map((p) => [p.id, p.name]));
+    const serviceName = new Map(services.map((s) => [s.id, s.name]));
+    const apptById = new Map(appointments.map((a) => [a.id, a]));
+    return {
+      clinic: toClinic(clinic),
+      services: services.map((s) => ({ id: s.id, name: s.name, priceCents: s.priceCents, durationMin: s.durationMin, description: s.description || "", active: s.active === 1 })),
+      plans: plans.map((p) => ({ id: p.id, name: p.name, priceCents: p.priceCents, description: p.description || "", active: p.active === 1, patientsCount: patients.filter((pt) => pt.planId === p.id).length })),
+      patients: patients.map((p) => ({ id: p.id, name: p.name, phone: p.phone || "", status: p.status, lastVisit: p.lastVisit || "", planId: p.planId ?? null, notes: p.notes || "" })),
+      appointments: appointments.map((a) => ({ id: a.id, patientId: a.patientId, patientName: patientName.get(a.patientId) || "Paciente removido", serviceId: a.serviceId ?? null, serviceName: a.serviceId != null ? serviceName.get(a.serviceId) || "" : "", startsAt: iso(a.startsAt), status: a.status, notes: a.notes || "" })),
+      revenue: revenue.map((r) => ({ id: r.id, description: r.description, amountCents: r.amountCents, paidOn: r.paidOn || "", category: r.category || "" })),
+      outreach: outreachRows.map((o) => ({ id: o.id, patientId: o.patientId, patientName: patientName.get(o.patientId) || "Paciente removido", message: o.message, status: o.status, createdAt: iso(o.createdAt) })),
+      reminders: reminderRows.map((r) => {
+        const appt = apptById.get(r.appointmentId);
+        return {
+          id: r.id,
+          appointmentId: r.appointmentId,
+          patientName: appt ? patientName.get(appt.patientId) || "Paciente removido" : "Paciente removido",
+          serviceName: appt && appt.serviceId != null ? serviceName.get(appt.serviceId) || "" : "",
+          startsAt: appt ? iso(appt.startsAt) : "",
+          kind: r.kind,
+          status: r.status,
+        };
+      }),
+    };
+  },
+};
+
+Actions.saveService = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    const name = reqStr(args.name, { min: 1, max: 120, label: "o nome do serviço" });
+    const values = {
+      name,
+      priceCents: reqInt(args.priceCents, { min: 0, label: "preço" }),
+      durationMin: reqInt(args.durationMin ?? 30, { min: 5, max: 1440, label: "duração" }),
+      description: optStr(args.description, 500),
+      active: args.active === false ? 0 : 1,
+    };
+    if (args.id) {
+      const row = findInClinic(db, "services", clinicId, reqId(args.id, "serviço"), "Serviço não encontrado nesta clínica.");
+      Object.assign(row, values);
+      return { id: row.id };
+    }
+    const row = insertRow(db, "services", { clinicId, ...values });
+    return { id: row.id };
+  },
+};
+
+Actions.deleteService = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "serviço");
+    db.services = db.services.filter((s) => !(s.id === id && s.clinicId === clinicId));
+    return { ok: true };
+  },
+};
+
+Actions.savePlan = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    const name = reqStr(args.name, { min: 1, max: 120, label: "o nome do plano" });
+    const values = {
+      name,
+      priceCents: reqInt(args.priceCents, { min: 0, label: "preço" }),
+      description: optStr(args.description, 500),
+      active: args.active === false ? 0 : 1,
+    };
+    if (args.id) {
+      const row = findInClinic(db, "clinicPlans", clinicId, reqId(args.id, "plano"), "Plano não encontrado nesta clínica.");
+      Object.assign(row, values);
+      return { id: row.id };
+    }
+    const row = insertRow(db, "clinicPlans", { clinicId, ...values });
+    return { id: row.id };
+  },
+};
+
+Actions.deletePlan = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "plano");
+    findInClinic(db, "clinicPlans", clinicId, id, "Plano não encontrado nesta clínica.");
+    for (const p of db.patients) {
+      if (p.planId === id && p.clinicId === clinicId) p.planId = null;
+    }
+    db.clinicPlans = db.clinicPlans.filter((p) => !(p.id === id && p.clinicId === clinicId));
+    return { ok: true };
+  },
+};
+
+Actions.savePatient = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    const planId = args.planId == null ? null : reqId(args.planId, "plano");
+    if (planId != null) findInClinic(db, "clinicPlans", clinicId, planId, "Plano não encontrado nesta clínica.");
+    const values = {
+      name: reqStr(args.name, { min: 1, max: 120, label: "o nome do paciente" }),
+      phone: optStr(args.phone, 40),
+      status: reqEnum(args.status || "ativo", ["ativo", "inativo"], "status"),
+      lastVisit: optStr(args.lastVisit, 10),
+      planId,
+      notes: optStr(args.notes, 500),
+    };
+    if (args.id) {
+      const row = findInClinic(db, "patients", clinicId, reqId(args.id, "paciente"), "Paciente não encontrado nesta clínica.");
+      Object.assign(row, values);
+      return { id: row.id };
+    }
+    const row = insertRow(db, "patients", { clinicId, ...values });
+    return { id: row.id };
+  },
+};
+
+Actions.deletePatient = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "paciente");
+    db.patients = db.patients.filter((p) => !(p.id === id && p.clinicId === clinicId));
+    return { ok: true };
+  },
+};
+
+Actions.saveAppointment = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    const patientId = reqId(args.patientId, "paciente");
+    findInClinic(db, "patients", clinicId, patientId, "Paciente não encontrado nesta clínica.");
+    const serviceId = args.serviceId == null ? null : reqId(args.serviceId, "serviço");
+    if (serviceId != null) findInClinic(db, "services", clinicId, serviceId, "Serviço não encontrado nesta clínica.");
+    const when = new Date(String(args.startsAt || ""));
+    if (Number.isNaN(when.getTime())) throw err("Data e hora da consulta inválidas.");
+    const values = {
+      patientId,
+      serviceId,
+      startsAt: when.getTime(),
+      status: reqEnum(args.status || "agendado", ["agendado", "confirmado", "concluido", "cancelado", "faltou"], "status"),
+      notes: optStr(args.notes, 500),
+    };
+    if (args.id) {
+      const row = findInClinic(db, "appointments", clinicId, reqId(args.id, "consulta"), "Consulta não encontrada nesta clínica.");
+      Object.assign(row, values);
+      return { id: row.id };
+    }
+    const row = insertRow(db, "appointments", { clinicId, ...values });
+    return { id: row.id };
+  },
+};
+
+Actions.setAppointmentStatus = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "consulta");
+    const appt = findInClinic(db, "appointments", clinicId, id, "Consulta não encontrada nesta clínica.");
+    appt.status = reqEnum(args.status, ["agendado", "confirmado", "concluido", "cancelado", "faltou"], "status");
+    if (appt.status === "concluido") {
+      const day = new Date(appt.startsAt).toISOString().slice(0, 10);
+      const patient = db.patients.find((p) => p.id === appt.patientId && p.clinicId === clinicId);
+      if (patient) {
+        patient.status = "ativo";
+        patient.lastVisit = day;
+      }
+    }
+    return { ok: true };
+  },
+};
+
+Actions.deleteAppointment = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "consulta");
+    findInClinic(db, "appointments", clinicId, id, "Consulta não encontrada nesta clínica.");
+    db.reminders = db.reminders.filter((r) => !(r.appointmentId === id && r.clinicId === clinicId));
+    db.appointments = db.appointments.filter((a) => !(a.id === id && a.clinicId === clinicId));
+    return { ok: true };
+  },
+};
+
+Actions.addRevenue = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    const row = insertRow(db, "revenueEntries", {
+      clinicId,
+      description: reqStr(args.description, { min: 1, max: 200, label: "a descrição" }),
+      amountCents: reqInt(args.amountCents, { min: 1, label: "valor" }),
+      paidOn: reqStr(args.paidOn, { min: 10, max: 10, label: "a data do pagamento" }),
+      category: optStr(args.category, 60),
+    });
+    return { id: row.id };
+  },
+};
+
+Actions.deleteRevenue = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "lançamento");
+    db.revenueEntries = db.revenueEntries.filter((r) => !(r.id === id && r.clinicId === clinicId));
+    return { ok: true };
+  },
+};
+
+Actions.draftOutreach = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const clinic = findClinic(db, clinicId);
+    const patient = findInClinic(db, "patients", clinicId, reqId(args.patientId, "paciente"), "Paciente não encontrado nesta clínica.");
+    const firstName = (patient.name || "").split(" ")[0] || patient.name;
+    const system = `Você é ${clinic.attendantName}, a atendente da clínica "${clinic.name}". Escreva uma mensagem curta de WhatsApp convidando um paciente inativo para um retorno. Tom acolhedor, no máximo 4 linhas, sem inventar preços, promoções ou serviços. Responda SOMENTE com um JSON {"message": "..."}.`;
+    const user = `Paciente: ${patient.name} (chame de ${firstName}), sem visitar a clínica${patient.lastVisit ? ` desde ${patient.lastVisit}` : ""}. Regras da clínica: ${clinic.rules || "nenhuma regra extra"}.`;
+    const ai = await aiComplete(system, user);
+    if (ai) return { message: ai };
+    return {
+      message: `Olá, ${firstName}! Aqui é ${clinic.attendantName}, da ${clinic.name}. Sentimos a sua falta por aqui — que tal marcar um retorno/avaliação? Me diga um dia e horário que funcione para você e eu já deixo reservado.`,
+    };
+  },
+};
+
+Actions.saveOutreach = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    const patientId = reqId(args.patientId, "paciente");
+    findInClinic(db, "patients", clinicId, patientId, "Paciente não encontrado nesta clínica.");
+    const row = insertRow(db, "outreach", {
+      clinicId,
+      patientId,
+      message: reqStr(args.message, { min: 1, max: 2000, label: "a mensagem" }),
+      status: "pendente",
+    });
+    return { id: row.id };
+  },
+};
+
+Actions.setOutreachStatus = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "contato");
+    const row = findInClinic(db, "outreach", clinicId, id, "Contato não encontrado nesta clínica.");
+    row.status = reqEnum(args.status, ["pendente", "enviado", "respondido", "agendado"], "status");
+    if (row.status === "agendado") {
+      const patient = db.patients.find((p) => p.id === row.patientId && p.clinicId === clinicId);
+      if (patient) patient.status = "ativo";
+    }
+    return { ok: true };
+  },
+};
+
+Actions.markReminderSent = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "lembrete");
+    const row = db.reminders.find((r) => r.id === id && r.clinicId === clinicId);
+    if (row) row.status = "enviado";
+    return { ok: true };
+  },
+};
+
+function stripHtml(html) {
+  return String(html || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+Actions.importFromWebsite = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const clinic = findClinic(db, clinicId);
+    if (!clinic.websiteUrl.trim()) {
+      throw err("Informe o site oficial da clínica nas configurações antes de importar.");
+    }
+    let res;
+    try {
+      res = await fetch(clinic.websiteUrl, {
+        headers: { "User-Agent": "MS-atendimento/1.0 (+https://ms-maria-wislandia.vercel.app)", Accept: "text/html,application/xhtml+xml" },
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      throw err("Não foi possível abrir o site oficial da clínica agora. Confira o endereço nas configurações e tente de novo.");
+    }
+    if (!res.ok) {
+      throw err(`O site oficial respondeu com erro (${res.status}). Confira o endereço nas configurações e tente de novo.`);
+    }
+    const html = await res.text();
+    const text = stripHtml(html).slice(0, 8000);
+    if (!text) {
+      throw err("O site oficial foi aberto, mas não foi possível extrair informações dele. Confira o endereço nas configurações.");
+    }
+    clinic.knowledge = text;
+    return { started: true, detail: "As informações do site oficial foram lidas e gravadas nas configurações da clínica." };
+  },
+};
+
+Actions.applyWebsiteImport = {
+  async handler(db, args) {
+    const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+    clinic.knowledge = reqStr(args.knowledge, { min: 1, max: 8000, label: "o texto extraído do site" });
+    return { ok: true };
+  },
+};
+
+Actions.testAgent = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const clinic = findClinic(db, clinicId);
+    const services = db.services.filter((s) => s.clinicId === clinicId && s.active === 1);
+    const plans = db.clinicPlans.filter((p) => p.clinicId === clinicId && p.active === 1);
+    const history = Array.isArray(args.history) ? args.history.slice(-20) : [];
+    const message = reqStr(args.message, { min: 1, max: 1000, label: "a mensagem" });
+    const servicesText =
+      services.length > 0
+        ? services.map((s) => `- ${s.name}: ${brl(s.priceCents)} (duração ${s.durationMin} min)${s.description ? ` — ${s.description}` : ""}`).join("\n")
+        : "Nenhum serviço cadastrado.";
+    const plansText =
+      plans.length > 0
+        ? plans.map((p) => `- ${p.name}: ${brl(p.priceCents)}${p.description ? ` — ${p.description}` : ""}`).join("\n")
+        : "Nenhum plano cadastrado.";
+    const historyText = history.map((h) => `${h.role === "patient" ? "Paciente" : clinic.attendantName}: ${h.text}`).join("\n");
+    const system = `Você é ${clinic.attendantName}, a atendente virtual da clínica "${clinic.name}"${clinic.specialty ? ` (${clinic.specialty})` : ""}${clinic.city ? `, em ${clinic.city}` : ""}, atendendo um paciente no WhatsApp.
+
+REGRAS INEGOCIÁVEIS:
+- Use SOMENTE as informações abaixo. Nunca invente preços, horários, serviços, planos, endereços ou condições que não estejam aqui.
+- Se o paciente perguntar algo que não está nas informações, diga com educação que vai confirmar com a equipe da clínica e que retornam em seguida — não chute.
+- Cumpra sempre as regras definidas pelo dono da clínica.
+- Para agendar, ofereça ajuda e peça nome e preferência de dia/horário dentro do horário de funcionamento.
+- Seja acolhedora, breve e clara, em português do Brasil.
+
+HORÁRIO DE FUNCIONAMENTO: ${formatHours(clinic.hoursJson)}
+
+SERVIÇOS E PREÇOS:
+${servicesText}
+
+PLANOS DA CLÍNICA:
+${plansText}
+
+INFORMAÇÕES DA CLÍNICA (site oficial e painel):
+${clinic.knowledge || "Nenhuma informação adicional cadastrada."}
+
+REGRAS DEFINIDAS PELO DONO DA CLÍNICA:
+${clinic.rules || "Nenhuma regra adicional cadastrada."}
+
+CONTATO DA CLÍNICA: telefone/WhatsApp ${clinic.phone || "não informado"}, e-mail ${clinic.email || "não informado"}.
+
+Responda SOMENTE com um JSON {"reply": "..."}.`;
+    const ai = await aiComplete(system, `Conversa até aqui:\n${historyText || "(início da conversa)"}\n\nNova mensagem do paciente: ${message}`);
+    if (ai) return { reply: ai };
+    // Sem chave de IA configurada: responde com as regras do painel, sem
+    // inventar nada — preço, horário, planos ou contato, conforme a pergunta.
+    const lower = message.toLowerCase();
+    const service = services.find((s) => lower.includes(s.name.toLowerCase()));
+    if (service) {
+      return { reply: `Oi! ${service.name} custa ${brl(service.priceCents)} e dura cerca de ${service.durationMin} minutos${service.description ? ` — ${service.description}` : ""}. Quer que eu veja um horário para você?` };
+    }
+    if (/hor[aá]rio|funcion|abre|fecha|atende|s[aá]bado|domingo|segunda/.test(lower)) {
+      return { reply: `Oi! Nosso horário de funcionamento é: ${formatHours(clinic.hoursJson)} Quer que eu veja um horário para você?` };
+    }
+    if (/plano/.test(lower)) {
+      return { reply: plans.length > 0 ? `Oi! Estes são os nossos planos:\n${plansText} Quer saber mais sobre algum deles?` : "Oi! No momento não temos planos cadastrados. Posso ajudar com outra informação?" };
+    }
+    if (/pre[çc]o|valor|quanto custa|quanto [ée]/.test(lower)) {
+      return { reply: services.length > 0 ? `Oi! Estes são os nossos serviços e preços:\n${servicesText} Qual deles você quer?` : "Oi! Ainda não temos serviços com preços cadastrados. Vou confirmar com a equipe e te retorno." };
+    }
+    if (/endere[çc]o|onde fica|local/.test(lower)) {
+      return { reply: `Oi! Você pode falar com a gente pelo telefone/WhatsApp ${clinic.phone || "informado no painel"} ou pelo e-mail ${clinic.email || "informado no painel"}.` };
+    }
+    return { reply: `Oi! Aqui é ${clinic.attendantName}, da ${clinic.name}. Vou confirmar essa informação com a equipe e já te retorno, tá bem? Enquanto isso, posso ajudar com horários, preços ou agendamento?` };
+  },
+};
+
+// --- despacho ------------------------------------------------------------
+async function dispatch(action, args) {
+  const def = Actions[action];
+  if (!def) throw err(`Ação desconhecida: ${action}.`);
+  const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  if (def.read) {
+    const db = await readDb();
+    return def.handler(db, a);
+  }
+  return withDb(async (db) => def.handler(db, a));
+}
+
+// --- handler da função serverless (Vercel) -------------------------------
+async function handleAction(req, res) {
+  try {
+    if (req.method !== "POST") {
+      res.status(405).json({ error: "Método não permitido. Use POST." });
+      return;
+    }
+    let body = req.body;
+    if (typeof body === "string") {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        body = null;
+      }
+    }
+    if (!body || typeof body !== "object" || typeof body.action !== "string") {
+      res.status(400).json({ error: "Pedido inválido: informe a ação." });
+      return;
+    }
+    const data = await dispatch(body.action, body.args || {});
+    res.status(200).json({ data });
+  } catch (e) {
+    // Erros de ação (senha incorreta, validação etc.) chegam aqui com a
+    // mensagem em português: HTTP 400 e o cliente exibe a mensagem.
+    // Erros inesperados de infra também viram 400 com mensagem genérica,
+    // para o cliente nunca receber um 500 vazio.
+    const msg = e instanceof Error ? e.message : "Erro inesperado no servidor.";
+    const text = String(msg || "").replace(/^Error:\s*/, "").trim().slice(0, 500) || "Erro inesperado no servidor.";
+    res.status(400).json({ error: text });
+  }
+}
+
+module.exports = handleAction;
+module.exports.default = handleAction;

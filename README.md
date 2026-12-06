@@ -14,12 +14,14 @@ Repositório **exclusivo da MS** (SaaS de atendimento automático no WhatsApp pa
 | Caminho | O que é |
 | --- | --- |
 | `index.html` + `assets/` | A interface da MS pronta para o navegador (página de vendas, painel da clínica e super admin), servida pela Vercel |
-| `vercel.json` | Configuração de publicação da Vercel (site estático, sem etapa de build) |
+| `api/actions.js` | O backend de produção na Vercel (função serverless, Node sem dependências): recebe `POST /actions` e executa as mesmas ações do backend original — login da clínica, acesso dos donos, painel, agenda, faturamento, reativação e agente |
+| `vercel.json` | Configuração de publicação da Vercel: `/actions` vai para a função `api/actions.js`; o resto cai na interface |
 | `source/` | O código-fonte completo da MS para controle de versão: `source/client` (interface React), `source/server` (ações e regras do backend) e `source/drizzle` (estrutura do banco de dados) |
 
 ## Variáveis de ambiente
 
-- `AI_GATEWAY_API_KEY` — chave do agente de IA (Vercel AI Gateway, modelo padrão `openai/gpt-4o-mini`). A chave fica **somente** nas variáveis de ambiente do projeto na Vercel. Nunca coloque a chave neste repositório.
+- `AI_GATEWAY_API_KEY` — chave do agente de IA (Vercel AI Gateway, modelo padrão `openai/gpt-4o-mini`). A chave fica **somente** nas variáveis de ambiente do projeto na Vercel. Nunca coloque a chave neste repositório. Sem ela, o agente de atendimento responde com as regras do painel (sem inventar nada).
+- `BLOB_READ_WRITE_TOKEN` — token do Blob privado da Vercel (store `ms-maria-wislandia-db`), criado automaticamente quando o store foi ligado ao projeto. É ele que guarda o banco de dados da MS em produção. Nunca coloque o token neste repositório.
 
 ## Como atualizar
 
@@ -27,6 +29,10 @@ Repositório **exclusivo da MS** (SaaS de atendimento automático no WhatsApp pa
 2. Faça push para a branch `main`.
 3. A Vercel publica a nova versão em produção sozinha, em instantes.
 
-## Observação sobre o backend
+## Como funciona o backend em produção
 
-A interface publicada na Vercel é a vitrine e os painéis da MS. O backend com o banco de dados das clínicas (cadastros, agenda, faturamento, conexão WhatsApp via Kapso) roda no ambiente do sistema MS; cada clínica só acessa os próprios dados — o agente de cada clínica responde somente com os dados do painel e do site daquela clínica.
+- A função `api/actions.js` atende `POST /actions` com `{ action, args }` e devolve `{ data }` (ou `{ error }` com mensagem em português quando a ação falha, ex.: senha incorreta).
+- O banco de dados é um documento JSON guardado no Blob **privado** da Vercel (store `ms-maria-wislandia-db`, região `iad1`). Só a função serverless lê e grava esse documento, usando o `BLOB_READ_WRITE_TOKEN` — o navegador nunca vê o token nem o documento.
+- Senhas (clínicas e donos): só o hash PBKDF2 fica gravado; a senha em texto nunca é gravada em lugar nenhum.
+- Acesso dos donos: o banco já nasce com os dois donos (Maria e Samuel, 50% cada) sem e-mail e sem senha. O acesso é definido pela ação `setOwnerAccess` (só o hash é gravado) — a dona define o e-mail e a senha de cada dono depois da publicação, sem que a senha apareça em código, commit ou log.
+- Login com e-mail de dono no formulário da clínica: o servidor recusa com a orientação de usar o acesso dos donos na mesma página de login, em vez de um erro genérico.
