@@ -475,43 +475,6 @@ const Actions = {
     },
   },
 
-  diagBlobWrite: {
-    read: true,
-    async handler() {
-      // Diagnóstico temporário: testa PUT + GET no Blob e devolve só os
-      // códigos de status (nenhum segredo, nenhum dado do banco).
-      const token = process.env.BLOB_READ_WRITE_TOKEN;
-      if (!token) return { tokenPresent: false };
-      const putRes = await fetch(`${BLOB_API}/ms-diag.json`, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          "x-vercel-blob-add-random-suffix": "0",
-          "x-vercel-blob-access": "private",
-          "x-api-version": "7",
-        },
-        body: JSON.stringify({ diag: true, at: Date.now() }),
-        signal: AbortSignal.timeout(8000),
-      });
-      const putText = (await putRes.text()).slice(0, 300);
-      let getStatus = null;
-      let putUrl = "";
-      try {
-        const parsed = JSON.parse(putText);
-        putUrl = parsed.url || "";
-      } catch { /* ignore */ }
-      if (putUrl) {
-        const getRes = await fetch(putUrl, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(8000),
-        });
-        getStatus = getRes.status;
-      }
-      return { tokenPresent: true, putStatus: putRes.status, putText, getStatus };
-    },
-  },
-
   listClinics: {
     read: true,
     async handler(db) {
