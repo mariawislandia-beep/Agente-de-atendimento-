@@ -240,38 +240,13 @@ function ChatPreview() {
   );
 }
 
-function SalesPage({ onStart }: { onStart: (clinicId: number) => void }) {
-  const queryClient = useQueryClient();
-  const [form, setForm] = useState({
-    name: "",
-    ownerName: "",
-    email: "",
-    phone: "",
-    specialty: "",
-    city: "",
-    websiteUrl: "",
-  });
-  const [error, setError] = useState("");
-  const create = useMutation({
-    mutationFn: (args: typeof form) => api.createClinic(args),
-    onSuccess: (res) => {
-      void queryClient.invalidateQueries({ queryKey: ["clinics"] });
-      onStart(res.id);
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Não foi possível cadastrar. Tente de novo."),
-  });
-  const submit = (ev: FormEvent) => {
-    ev.preventDefault();
-    if (!form.name.trim()) {
-      setError("Informe o nome da clínica para começar.");
-      return;
-    }
-    setError("");
-    create.mutate(form);
-  };
-  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
-    setForm((f) => ({ ...f, [k]: e.target.value }));
-
+function SalesPage({
+  onLogin,
+  onSignup,
+}: {
+  onLogin: () => void;
+  onSignup: () => void;
+}) {
   return (
     <div>
       {/* HERO */}
@@ -284,10 +259,10 @@ function SalesPage({ onStart }: { onStart: (clinicId: number) => void }) {
             <p className="font-display text-sm font-bold uppercase tracking-[0.2em] text-[#b8e62e]">
               Atendimento automático para clínicas
             </p>
-            <h1 className="font-display mt-4 text-4xl font-extrabold leading-[1.08] md:text-5xl">
+            <h1 className="font-display mt-4 text-[2rem] font-extrabold leading-[1.12] min-[420px]:text-4xl md:text-5xl md:leading-[1.08]">
               Sua clínica atendendo no WhatsApp{" "}
-              <span className="ms-shimmer-text">24 horas</span>, sem você
-              precisar responder ninguém.
+              <span className="ms-shimmer-text whitespace-nowrap">24 horas</span>, sem
+              você precisar responder ninguém.
             </h1>
             <p className="mt-5 max-w-md text-lg text-emerald-50/90">
               O agente conhece sua clínica pelo site oficial e pelo seu painel:
@@ -302,12 +277,20 @@ function SalesPage({ onStart }: { onStart: (clinicId: number) => void }) {
                 </p>
                 <p className="text-sm text-emerald-100/80">por clínica</p>
               </div>
-              <a
-                href="#comecar"
+              <button
+                type="button"
+                onClick={onSignup}
                 className="inline-flex items-center gap-2 rounded-2xl bg-[#b8e62e] px-6 py-3.5 font-display text-base font-bold text-[#052e22] transition hover:brightness-110"
               >
                 Começar agora <ArrowRight size={18} aria-hidden />
-              </a>
+              </button>
+              <button
+                type="button"
+                onClick={onLogin}
+                className="inline-flex items-center gap-2 rounded-2xl border border-white/40 px-6 py-3.5 font-display text-base font-bold text-white transition hover:bg-white/10"
+              >
+                Entrar
+              </button>
             </div>
           </div>
           <div className="flex justify-center md:justify-end">
@@ -391,58 +374,312 @@ function SalesPage({ onStart }: { onStart: (clinicId: number) => void }) {
         </div>
       </section>
 
-      {/* CADASTRO */}
-      <section id="comecar" className="mx-auto max-w-3xl px-4 py-14">
-        <h2 className="font-display text-center text-2xl font-bold text-[var(--text)] md:text-3xl">
-          Cadastre sua clínica e monte seu painel
+      {/* COMEÇAR — simples: vai para login / cadastro */}
+      <section id="comecar" className="mx-auto max-w-xl px-4 py-14 text-center">
+        <h2 className="font-display text-2xl font-bold text-[var(--text)] md:text-3xl">
+          Pronto para começar?
         </h2>
-        <p className="mt-2 text-center text-[var(--dim)]">
-          Leva um minuto. Você já entra no painel para cadastrar serviços,
-          preços, horários e regras do seu agente.
+        <p className="mt-2 text-[var(--dim)]">
+          Crie a conta da sua clínica em menos de um minuto — ou entre se você já tem conta.
         </p>
-        <form
-          onSubmit={submit}
-          className="mt-8 space-y-4 rounded-3xl bg-[var(--surface)] p-6 shadow-sm ring-1 ring-[var(--border)]"
-        >
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Nome da clínica *">
-              <input {...FIELDS.createClinic.name} className={inputCls} value={form.name} onChange={set("name")} placeholder="Ex.: Clínica Sorriso" />
-            </Field>
-            <Field label="Nome do dono / responsável">
-              <input {...FIELDS.createClinic.ownerName} className={inputCls} value={form.ownerName} onChange={set("ownerName")} placeholder="Ex.: Dra. Ana Paula" />
-            </Field>
-            <Field label="E-mail">
-              <input {...FIELDS.createClinic.email} className={inputCls} value={form.email} onChange={set("email")} placeholder="contato@clinica.com.br" />
-            </Field>
-            <Field label="Telefone / WhatsApp da clínica">
-              <input {...FIELDS.createClinic.phone} className={inputCls} value={form.phone} onChange={set("phone")} placeholder="(00) 90000-0000" />
-            </Field>
-            <Field label="Especialidade">
-              <input {...FIELDS.createClinic.specialty} className={inputCls} value={form.specialty} onChange={set("specialty")} placeholder="Ex.: Odontologia" />
-            </Field>
-            <Field label="Cidade">
-              <input {...FIELDS.createClinic.city} className={inputCls} value={form.city} onChange={set("city")} placeholder="Ex.: Juazeiro - BA" />
-            </Field>
-          </div>
-          <Field label="Site oficial da clínica">
-            <input {...FIELDS.createClinic.websiteUrl} className={inputCls} value={form.websiteUrl} onChange={set("websiteUrl")} placeholder="https://www.suaclinica.com.br" />
-          </Field>
-          {error && (
-            <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-[var(--danger)] dark:bg-red-950/40">
-              {error}
-            </p>
-          )}
-          <button type="submit" disabled={create.isPending} className={`${btnPrimary} w-full py-3 text-base`}>
-            {create.isPending ? "Cadastrando…" : "Criar minha clínica — R$ 75/mês"}
-            <ArrowRight size={18} aria-hidden />
+        <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:justify-center">
+          <button type="button" onClick={onSignup} className={`${btnPrimary} px-6 py-3 text-base`}>
+            Criar conta — R$ 75/mês <ArrowRight size={18} aria-hidden />
           </button>
-          <p className="text-center text-xs text-[var(--dim)]">
-            A cobrança é ativada depois, junto com a dona da MS. Seu painel já
-            fica disponível para montar tudo.
-          </p>
-        </form>
+          <button type="button" onClick={onLogin} className={`${btnGhost} px-6 py-3 text-base`}>
+            Já tenho conta — Entrar
+          </button>
+        </div>
       </section>
     </div>
+  );
+}
+
+/* --------------------------------------------------------------- login */
+
+// Um acesso de Super Admin por dono da MS (Maria e Samuel). Cada bloco tem
+// e-mail e senha próprios; a senha vai para o servidor, que confere contra
+// o hash gravado — a senha nunca aparece em texto em tela nenhuma.
+function AdminAccessBlock({
+  owner,
+  onSuccess,
+}: {
+  owner: { id: number; name: string; sharePercent: number };
+  onSuccess: (ownerName: string) => void;
+}) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const login = useMutation({
+    mutationFn: (args: { email: string; password: string }) => api.loginAdmin(args),
+    onSuccess: () => onSuccess(owner.name),
+    onError: (e) =>
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Não foi possível entrar. Confira e-mail e senha e tente de novo.",
+      ),
+  });
+  const submit = (ev: FormEvent) => {
+    ev.preventDefault();
+    if (!email.trim()) {
+      setError("Informe o seu e-mail de dono.");
+      return;
+    }
+    if (!password) {
+      setError("Informe a sua senha.");
+      return;
+    }
+    setError("");
+    login.mutate({ email: email.trim(), password });
+  };
+  const darkInput =
+    "w-full rounded-xl border border-white/25 bg-white/10 px-3 py-2 text-base text-white placeholder:text-emerald-100/50 outline-none focus:border-[#b8e62e]";
+  return (
+    <form
+      onSubmit={submit}
+      className="rounded-2xl bg-white/10 p-4 ring-1 ring-white/15"
+      aria-label={`Acesso do Super Admin — ${owner.name}`}
+    >
+      <p className="font-display flex items-center gap-2 font-bold text-white">
+        <Crown size={16} aria-hidden className="text-[#b8e62e]" />
+        {owner.name}
+        <span className="text-xs font-semibold text-emerald-50/75">
+          dono(a) da MS · {owner.sharePercent}% da receita
+        </span>
+      </p>
+      <div className="mt-3 space-y-3">
+        <div>
+          <label htmlFor={`admin-email-${owner.id}`} className="mb-1 block text-sm font-semibold text-white">
+            E-mail
+          </label>
+          <input
+            {...FIELDS.loginAdmin.email}
+            id={`admin-email-${owner.id}`}
+            type="email"
+            className={darkInput}
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="seu e-mail de dono"
+            autoComplete="username"
+          />
+        </div>
+        <div>
+          <label htmlFor={`admin-senha-${owner.id}`} className="mb-1 block text-sm font-semibold text-white">
+            Senha
+          </label>
+          <input
+            {...FIELDS.loginAdmin.password}
+            id={`admin-senha-${owner.id}`}
+            type="password"
+            className={darkInput}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="••••••••"
+            autoComplete="current-password"
+          />
+        </div>
+        {error && (
+          <p role="alert" className="rounded-xl bg-red-500/20 px-3 py-2 text-sm font-semibold text-red-100">
+            {error}
+          </p>
+        )}
+        <button
+          type="submit"
+          disabled={login.isPending}
+          className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#b8e62e] px-4 py-2.5 font-display text-base font-bold text-[#052e22] transition hover:brightness-110 disabled:opacity-50"
+        >
+          {login.isPending ? "Entrando…" : `Entrar como ${owner.name}`}
+          <ArrowRight size={18} aria-hidden />
+        </button>
+      </div>
+    </form>
+  );
+}
+
+// Página de login do SaaS: UM lugar de entrada, acessos separados.
+// À esquerda, a clínica entra no painel dela (o SaaS) usando o e-mail
+// cadastrado da clínica. À direita, numa área separada e restrita, ficam os
+// DOIS acessos de Super Admin — um para cada dono da MS (Maria e Samuel),
+// cada um com seu e-mail e sua senha. O Super Admin não aparece mais
+// misturado na navegação do SaaS: ele vive só aqui.
+function AuthPage({
+  initialTab,
+  onClinicLogin,
+  onAdminLogin,
+}: {
+  initialTab: "entrar" | "cadastro";
+  onClinicLogin: (clinicId: number) => void;
+  onAdminLogin: (ownerName: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const owners = useQuery({ queryKey: ["owners"], queryFn: () => api.getOwners({}) });
+  const [tab, setTab] = useState<"entrar" | "cadastro">(initialTab);
+  useEffect(() => { setTab(initialTab); }, [initialTab]);
+  const [showAdmin, setShowAdmin] = useState(false);
+
+  // login
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [showLoginPw, setShowLoginPw] = useState(false);
+  const [loginError, setLoginError] = useState("");
+
+  // cadastro
+  const [regName, setRegName] = useState("");
+  const [regOwner, setRegOwner] = useState("");
+  const [regEmail, setRegEmail] = useState("");
+  const [regPhone, setRegPhone] = useState("");
+  const [regPassword, setRegPassword] = useState("");
+  const [regConfirm, setRegConfirm] = useState("");
+  const [showRegPw, setShowRegPw] = useState(false);
+  const [regError, setRegError] = useState("");
+
+  const loginMut = useMutation({
+    mutationFn: (args: { email: string; password: string }) => api.loginClinic(args),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["clinics"] });
+      onClinicLogin(res.clinic.id);
+    },
+    onError: (e) => setLoginError(e instanceof Error ? e.message : "Não foi possível entrar. Confira e-mail e senha."),
+  });
+
+  const registerMut = useMutation({
+    mutationFn: () => api.registerClinic({ name: regName.trim(), ownerName: regOwner.trim(), email: regEmail.trim(), phone: regPhone.trim(), password: regPassword }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["clinics"] });
+      onClinicLogin(res.id);
+    },
+    onError: (e) => setRegError(e instanceof Error ? e.message : "Não foi possível criar a conta. Tente de novo."),
+  });
+
+  const submitLogin = (ev: FormEvent) => {
+    ev.preventDefault();
+    if (!loginEmail.trim()) { setLoginError("Informe o seu e-mail."); return; }
+    if (!loginPassword) { setLoginError("Informe a sua senha."); return; }
+    setLoginError("");
+    loginMut.mutate({ email: loginEmail.trim(), password: loginPassword });
+  };
+
+  const submitRegister = (ev: FormEvent) => {
+    ev.preventDefault();
+    if (!regName.trim()) { setRegError("Informe o nome da clínica."); return; }
+    if (!regEmail.trim()) { setRegError("Informe o e-mail da clínica."); return; }
+    if (!regPassword) { setRegError("Crie uma senha."); return; }
+    if (regPassword.length < 6) { setRegError("A senha precisa ter pelo menos 6 caracteres."); return; }
+    if (regPassword !== regConfirm) { setRegError("As senhas não conferem. Digite a mesma senha nos dois campos."); return; }
+    setRegError("");
+    registerMut.mutate();
+  };
+
+  const switchTab = (t: "entrar" | "cadastro") => { setTab(t); setLoginError(""); setRegError(""); };
+
+  return (
+    <main className="mx-auto w-full max-w-md px-4 py-10 md:py-14">
+      <div className="text-center">
+        <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent)] font-display text-lg font-extrabold text-white">MS</span>
+        <h1 className="font-display mt-4 text-2xl font-extrabold text-[var(--text)]">
+          {tab === "entrar" ? "Entrar na sua conta" : "Criar sua conta"}
+        </h1>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {tab === "entrar" ? "Acesse o painel da sua clínica." : "Cadastre sua clínica e acesse o painel. R$ 75/mês por clínica."}
+        </p>
+      </div>
+
+      {/* Abas Entrar / Criar conta */}
+      <div className="mt-6 grid grid-cols-2 rounded-2xl bg-[var(--surface-2)] p-1" role="tablist" aria-label="Entrar ou criar conta">
+        <button type="button" role="tab" aria-selected={tab === "entrar"} onClick={() => switchTab("entrar")} className={`rounded-xl px-4 py-2.5 font-display text-sm font-bold transition ${tab === "entrar" ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--dim)]"}`}>
+          Entrar
+        </button>
+        <button type="button" role="tab" aria-selected={tab === "cadastro"} onClick={() => switchTab("cadastro")} className={`rounded-xl px-4 py-2.5 font-display text-sm font-bold transition ${tab === "cadastro" ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--dim)]"}`}>
+          Criar conta
+        </button>
+      </div>
+
+      <div className="mt-4 rounded-3xl bg-[var(--surface)] p-6 shadow-sm ring-1 ring-[var(--border)]">
+        {tab === "entrar" ? (
+          <form onSubmit={submitLogin} className="space-y-4" aria-label="Formulário de login">
+            <Field label="E-mail">
+              <input {...FIELDS.loginClinic.email} type="email" className={inputCls} value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} placeholder="seu@email.com" autoComplete="email" />
+            </Field>
+            <div>
+              <label htmlFor="login-senha" className={labelCls}>Senha</label>
+              <div className="flex gap-2">
+                <input {...FIELDS.loginClinic.password} id="login-senha" type={showLoginPw ? "text" : "password"} className={inputCls} value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} placeholder="Sua senha" autoComplete="current-password" />
+                <button type="button" className={btnGhost} onClick={() => setShowLoginPw((v) => !v)} aria-label={showLoginPw ? "Ocultar senha" : "Mostrar senha"}>
+                  {showLoginPw ? <EyeOff size={17} aria-hidden /> : <Eye size={17} aria-hidden />}
+                </button>
+              </div>
+            </div>
+            {loginError && <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-[var(--danger)] dark:bg-red-950/40">{loginError}</p>}
+            <button type="submit" disabled={loginMut.isPending} className={`${btnPrimary} w-full py-3 text-base`}>
+              {loginMut.isPending ? "Entrando…" : "Entrar"} <ArrowRight size={18} aria-hidden />
+            </button>
+            <p className="text-center text-sm text-[var(--dim)]">
+              Ainda não tem conta?{" "}
+              <button type="button" onClick={() => switchTab("cadastro")} className="font-bold text-[var(--accent)] underline">Criar conta</button>
+            </p>
+          </form>
+        ) : (
+          <form onSubmit={submitRegister} className="space-y-4" aria-label="Formulário de cadastro">
+            <Field label="Nome da clínica *">
+              <input {...FIELDS.registerClinic.name} className={inputCls} value={regName} onChange={(e) => setRegName(e.target.value)} placeholder="Ex.: Clínica Sorriso" autoComplete="organization" />
+            </Field>
+            <Field label="Seu nome">
+              <input {...FIELDS.registerClinic.ownerName} className={inputCls} value={regOwner} onChange={(e) => setRegOwner(e.target.value)} placeholder="Ex.: Dra. Ana Paula" autoComplete="name" />
+            </Field>
+            <Field label="E-mail *">
+              <input {...FIELDS.registerClinic.email} type="email" className={inputCls} value={regEmail} onChange={(e) => setRegEmail(e.target.value)} placeholder="contato@suaclinica.com.br" autoComplete="email" />
+            </Field>
+            <Field label="Telefone / WhatsApp">
+              <input {...FIELDS.registerClinic.phone} className={inputCls} value={regPhone} onChange={(e) => setRegPhone(e.target.value)} placeholder="(00) 90000-0000" autoComplete="tel" />
+            </Field>
+            <div>
+              <label htmlFor="cadastro-senha" className={labelCls}>Senha *</label>
+              <div className="flex gap-2">
+                <input {...FIELDS.registerClinic.password} id="cadastro-senha" type={showRegPw ? "text" : "password"} className={inputCls} value={regPassword} onChange={(e) => setRegPassword(e.target.value)} placeholder="Mínimo 6 caracteres" autoComplete="new-password" />
+                <button type="button" className={btnGhost} onClick={() => setShowRegPw((v) => !v)} aria-label={showRegPw ? "Ocultar senha" : "Mostrar senha"}>
+                  {showRegPw ? <EyeOff size={17} aria-hidden /> : <Eye size={17} aria-hidden />}
+                </button>
+              </div>
+            </div>
+            <Field label="Confirmar senha *">
+              <input type="password" className={inputCls} value={regConfirm} onChange={(e) => setRegConfirm(e.target.value)} placeholder="Digite a senha de novo" autoComplete="new-password" aria-label="Confirmar senha" />
+            </Field>
+            {regError && <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-[var(--danger)] dark:bg-red-950/40">{regError}</p>}
+            <button type="submit" disabled={registerMut.isPending} className={`${btnPrimary} w-full py-3 text-base`}>
+              {registerMut.isPending ? "Criando conta…" : "Criar minha conta"} <ArrowRight size={18} aria-hidden />
+            </button>
+            <p className="text-center text-xs text-[var(--dim)]">Ao criar a conta, você já entra no painel para montar serviços, preços, horários e regras. A cobrança é ativada depois, junto com a equipe da MS.</p>
+            <p className="text-center text-sm text-[var(--dim)]">
+              Já tem conta?{" "}
+              <button type="button" onClick={() => switchTab("entrar")} className="font-bold text-[var(--accent)] underline">Entrar</button>
+            </p>
+          </form>
+        )}
+      </div>
+
+      {/* Super Admin — separado, discreto, só dos donos da MS */}
+      <div className="mt-8 border-t border-[var(--border)] pt-5 text-center">
+        <button type="button" onClick={() => setShowAdmin((v) => !v)} aria-expanded={showAdmin} className="inline-flex items-center gap-2 text-sm font-bold text-[var(--dim)] underline-offset-4 hover:underline">
+          <ShieldCheck size={15} aria-hidden /> Acesso dos donos da MS — Super Admin
+        </button>
+        {showAdmin && (
+          <section className="mt-4 rounded-3xl bg-[var(--accent-deep)] p-5 text-left text-white" aria-labelledby="login-admin-titulo">
+            <h2 id="login-admin-titulo" className="font-display flex items-center gap-2 text-base font-bold">
+              Super Admin <Lock size={14} aria-hidden className="text-[#b8e62e]" />
+            </h2>
+            <p className="mt-1 text-sm text-emerald-50/85">Área restrita, separada do acesso das clínicas. Um acesso para cada dono, com e-mail e senha próprios.</p>
+            <div className="mt-4 space-y-4">
+              {owners.isPending && <p className="text-sm text-emerald-50/80">Carregando os acessos dos donos…</p>}
+              {(owners.data?.owners ?? []).map((o) => (
+                <AdminAccessBlock key={o.id} owner={o} onSuccess={onAdminLogin} />
+              ))}
+              {owners.data && owners.data.owners.length === 0 && <p className="text-sm text-emerald-50/80">Nenhum acesso de dono configurado ainda.</p>}
+            </div>
+          </section>
+        )}
+      </div>
+    </main>
   );
 }
 
@@ -554,7 +791,13 @@ function OwnersSection() {
   );
 }
 
-function SuperAdmin({ onOpenClinic }: { onOpenClinic: (id: number) => void }) {
+function SuperAdmin({
+  onOpenClinic,
+  adminName = "",
+}: {
+  onOpenClinic: (id: number) => void;
+  adminName?: string;
+}) {
   const queryClient = useQueryClient();
   const clinics = useQuery({ queryKey: ["clinics"], queryFn: () => api.listClinics({}) });
   const [filter, setFilter] = useState<"todas" | "trial" | "ativa" | "bloqueada">("todas");
@@ -599,10 +842,28 @@ function SuperAdmin({ onOpenClinic }: { onOpenClinic: (id: number) => void }) {
       <p className="mt-1 text-[var(--dim)]">
         Você é a dona da MS: acompanhe, ative, bloqueie e defina o plano de cada clínica.
       </p>
+      {adminName && (
+        <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-2)] px-3 py-1 text-sm font-bold text-[var(--text)]">
+          <ShieldCheck size={14} aria-hidden className="text-[var(--accent)]" />
+          Sessão do Super Admin: {adminName}
+        </p>
+      )}
 
       <section className="mt-5 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]" aria-label="Produção e agente de IA">
-        <p className="font-bold text-[var(--text)]">Produção — Vercel + agente de IA</p>
+        <p className="font-bold text-[var(--text)]">Produção — GitHub → Vercel + agente de IA</p>
         <ul className="mt-1.5 list-disc space-y-1 pl-5 text-sm text-[var(--dim)]">
+          <li>
+            Repositório da MS no GitHub:{" "}
+            <a
+              href="https://github.com/mariawislandia-beep/Agente-de-atendimento-"
+              target="_blank"
+              rel="noreferrer"
+              className="font-bold text-[var(--accent)] underline"
+            >
+              mariawislandia-beep/Agente-de-atendimento-
+            </a>{" "}
+            — repositório só da MS, separado do MW. O código da MS já está preparado para subir na branch <strong className="text-[var(--text)]">main</strong>: a interface pronta (página de vendas, painéis e super admin), a configuração de publicação (<strong className="text-[var(--text)]">vercel.json</strong>) e o código-fonte completo em <strong className="text-[var(--text)]">source/</strong>.
+          </li>
           <li>
             Projeto de produção na Vercel: <strong className="text-[var(--text)]">ms-maria-wislandia</strong>, na mesma conta/time do projeto MW (mw-maria-wislandia). Endereço de produção:{" "}
             <a
@@ -612,7 +873,29 @@ function SuperAdmin({ onOpenClinic }: { onOpenClinic: (id: number) => void }) {
               className="font-bold text-[var(--accent)] underline"
             >
               ms-maria-wislandia.vercel.app
-            </a>
+            </a>{" "}
+            Quando a ligação estiver concluída, cada atualização enviada ao repositório publica em produção automaticamente.
+          </li>
+          <li>
+            <strong className="text-[var(--text)]">Faltam 2 liberações suas para concluir a ligação</strong> (tentado em 06/12/2026, os dois serviços recusaram por falta delas):
+            <ol className="mt-1 list-decimal space-y-1 pl-5">
+              <li>
+                <strong className="text-[var(--text)]">No GitHub:</strong> liberar o repositório <strong className="text-[var(--text)]">Agente-de-atendimento-</strong> para o aplicativo do Muse — hoje o GitHub responde “Resource not accessible by integration” e não deixa subir o código. Abra{" "}
+                <a
+                  href="https://github.com/apps/meta-muse-ai/installations/new"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-bold text-[var(--accent)] underline"
+                >
+                  a página de instalação do app
+                </a>
+                , escolha a sua conta e marque o repositório <strong className="text-[var(--text)]">Agente-de-atendimento-</strong>.
+              </li>
+              <li>
+                <strong className="text-[var(--text)]">Na Vercel:</strong> adicionar a conexão com o GitHub — hoje a Vercel responde “You need to add a Login Connection to your GitHub account first”. Na Vercel, abra o projeto <strong className="text-[var(--text)]">ms-maria-wislandia</strong> → <strong className="text-[var(--text)]">Settings → Git → Connect Git Repository</strong> e conecte a sua conta do GitHub (ou em <strong className="text-[var(--text)]">Settings → Login Connections</strong> da conta).
+              </li>
+            </ol>
+            Feitas as duas, o código sobe para o repositório, o repositório fica ligado ao projeto e a Vercel passa a publicar sozinha a cada atualização.
           </li>
           <li>Agente: modelos pelo Vercel AI Gateway (endpoint OpenAI-compatible), modelo padrão <strong className="text-[var(--text)]">openai/gpt-4o-mini</strong>, chave em <strong className="text-[var(--text)]">AI_GATEWAY_API_KEY</strong> — a chave fica só nas variáveis de ambiente da Vercel, nunca no código e nunca no painel das clínicas.</li>
           <li>Isolamento: o agente de cada clínica responde somente com os dados do painel e do site daquela clínica — nunca com dados de outra loja.</li>
@@ -2799,9 +3082,11 @@ function SettingsTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
 function ClinicPanel({
   clinicId,
   onExit,
+  exitLabel = "Voltar ao super admin",
 }: {
   clinicId: number;
   onExit: () => void;
+  exitLabel?: string;
 }) {
   const panel = useQuery({
     queryKey: ["clinic-panel", clinicId],
@@ -2826,7 +3111,7 @@ function ClinicPanel({
   return (
     <main className="mx-auto max-w-6xl px-4 py-6">
       <button type="button" className="mb-4 inline-flex items-center gap-1 font-bold text-[var(--accent)]" onClick={onExit}>
-        ← Voltar ao super admin
+        ← {exitLabel}
       </button>
       {panel.isPending && <p className="text-[var(--dim)]">Carregando o painel da clínica…</p>}
       {panel.error && (
@@ -2922,86 +3207,106 @@ function ClinicPanel({
 
 type View =
   | { kind: "vendas" }
+  | { kind: "auth"; tab: "entrar" | "cadastro" }
   | { kind: "admin" }
-  | { kind: "clinica"; clinicId: number };
+  | { kind: "clinica"; clinicId: number; from: "auth" | "admin" | "vendas" };
 
 export function App() {
   const [view, setView] = useState<View>({ kind: "vendas" });
-  const clinics = useQuery({ queryKey: ["clinics"], queryFn: () => api.listClinics({}) });
-  const clinicList = clinics.data?.clinics ?? [];
+  const [adminName, setAdminName] = useState("");
   return (
     <div className="min-h-screen bg-[var(--bg)] font-[family-name:var(--font-body)]">
       <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--surface)]/90 pt-safe backdrop-blur">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-2 px-4 py-3">
+        <div className="mx-auto flex max-w-6xl flex-nowrap items-center gap-1.5 px-3 py-3 sm:gap-2 sm:px-4">
           <button
             type="button"
             onClick={() => setView({ kind: "vendas" })}
-            className="font-display mr-1 flex items-center gap-2 text-xl font-extrabold text-[var(--text)]"
+            className="font-display flex shrink-0 items-center gap-2 text-xl font-extrabold text-[var(--text)]"
             aria-label="MS — ir para a página de vendas"
           >
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] font-display text-base font-extrabold text-white">
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)] font-display text-sm font-extrabold text-white shadow-[0_8px_20px_-8px_rgba(10,160,110,0.7)] sm:h-9 sm:w-9 sm:text-base">
               MS
             </span>
             <span className="hidden sm:inline">Atendimento p/ clínicas</span>
           </button>
-          <nav className="ml-auto flex flex-wrap items-center gap-2" aria-label="Navegação principal">
+          <nav className="ml-auto flex min-w-0 flex-nowrap items-center gap-1.5 sm:gap-2" aria-label="Navegação principal">
             <button
               type="button"
               onClick={() => setView({ kind: "vendas" })}
               aria-pressed={view.kind === "vendas"}
-              className={`rounded-full px-4 py-2 font-bold ${
+              className={`ms-float-btn whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-bold ring-1 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:px-4 sm:py-2 sm:text-base ${
                 view.kind === "vendas"
-                  ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                  : "text-[var(--text)]"
+                  ? "bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] text-white ring-white/40"
+                  : "bg-[var(--surface)]/70 text-[var(--text)] ring-[var(--border)] backdrop-blur"
               }`}
             >
               Página de vendas
             </button>
             <button
               type="button"
-              onClick={() => setView({ kind: "admin" })}
-              aria-pressed={view.kind === "admin"}
-              className={`rounded-full px-4 py-2 font-bold ${
-                view.kind === "admin"
-                  ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                  : "text-[var(--text)]"
+              onClick={() => setView({ kind: "auth", tab: "entrar" })}
+              aria-pressed={view.kind === "auth"}
+              className={`ms-float-btn ms-float-btn-2 inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-bold ring-1 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:gap-2 sm:px-4 sm:py-2 sm:text-base ${
+                view.kind === "auth"
+                  ? "bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] text-white ring-white/40"
+                  : "bg-[var(--surface)]/70 text-[var(--text)] ring-[var(--border)] backdrop-blur"
               }`}
             >
-              Super admin
+              <Lock size={13} aria-hidden className="shrink-0 sm:size-[15px]" /> Entrar
             </button>
-            {clinicList.length > 0 && (
-              <>
-                <label className="sr-only" htmlFor="abrir-clinica">Abrir painel de uma clínica</label>
-                <select
-                  id="abrir-clinica"
-                  className="max-w-52 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-bold text-[var(--text)]"
-                  value={view.kind === "clinica" ? String(view.clinicId) : ""}
-                  onChange={(e) => {
-                    if (e.target.value) setView({ kind: "clinica", clinicId: Number(e.target.value) });
-                  }}
-                >
-                  <option value="">Painel da clínica…</option>
-                  {clinicList.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={() => setView({ kind: "auth", tab: "cadastro" })}
+              className="ms-float-btn ms-float-btn-3 whitespace-nowrap rounded-full bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] px-2.5 py-1.5 text-xs font-bold text-white ring-1 ring-white/40 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:px-4 sm:py-2 sm:text-base"
+            >
+              Criar conta
+            </button>
           </nav>
         </div>
       </header>
 
       {view.kind === "vendas" && (
-        <SalesPage onStart={(id) => setView({ kind: "clinica", clinicId: id })} />
+        <SalesPage
+          onLogin={() => setView({ kind: "auth", tab: "entrar" })}
+          onSignup={() => setView({ kind: "auth", tab: "cadastro" })}
+        />
+      )}
+      {view.kind === "auth" && (
+        <AuthPage
+          initialTab={view.tab}
+          onClinicLogin={(id) => setView({ kind: "clinica", clinicId: id, from: "auth" })}
+          onAdminLogin={(name) => {
+            setAdminName(name);
+            setView({ kind: "admin" });
+          }}
+        />
       )}
       {view.kind === "admin" && (
-        <SuperAdmin onOpenClinic={(id) => setView({ kind: "clinica", clinicId: id })} />
+        <SuperAdmin
+          adminName={adminName}
+          onOpenClinic={(id) => setView({ kind: "clinica", clinicId: id, from: "admin" })}
+        />
       )}
       {view.kind === "clinica" && (
         <ClinicPanel
           key={view.clinicId}
           clinicId={view.clinicId}
-          onExit={() => setView({ kind: "admin" })}
+          exitLabel={
+            view.from === "admin"
+              ? "Voltar ao super admin"
+              : view.from === "auth"
+                ? "Voltar ao login"
+                : "Voltar à página de vendas"
+          }
+          onExit={() =>
+            setView(
+              view.from === "admin"
+                ? { kind: "admin" }
+                : view.from === "auth"
+                  ? { kind: "auth", tab: "entrar" }
+                  : { kind: "vendas" },
+            )
+          }
         />
       )}
 

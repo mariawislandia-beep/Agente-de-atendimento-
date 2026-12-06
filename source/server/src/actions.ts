@@ -2,7 +2,12 @@
 //
 // Three surfaces share this backend:
 //  - Página de vendas: createClinic (cadastro da clínica, status trial)
-//  - Super admin (Maria, dona do SaaS): listClinics, setClinicStatus,
+//  - Página de login: a clínica entra no SaaS com o e-mail cadastrado;
+//    separado dela, o Super Admin tem DOIS acessos próprios — um para
+//    cada dono da MS (Maria e Samuel) — via loginAdmin, que confere
+//    e-mail + senha contra o HASH PBKDF2 gravado em owners.password_hash
+//    (setOwnerAccess grava só o hash; a senha nunca fica em texto).
+//  - Super admin (donos da MS): listClinics, setClinicStatus,
 //    setClinicBilling — gerencia todas as clínicas
 //  - Painel da clínica: dashboard, serviços, planos, pacientes,
 //    agendamentos, faturamento, reativação, lembretes, configurações,
@@ -257,6 +262,71 @@ function brl(cents: number): string {
   });
 }
 
+// --- Acesso dos donos da MS (Super Admin) ------------------------------
+// As senhas dos donos NUNCA são gravadas em texto: só o hash PBKDF2 com
+// sal aleatório por dono fica no banco (owners.password_hash), no formato
+// "pbkdf2$<iterações>$<sal base64>$<hash base64>". A senha em si não
+// aparece em código, em painel nenhum e em nenhuma resposta de ação.
+const PBKDF2_ITERATIONS = 100_000;
+
+function bytesToB64(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const s = atob(b64);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToB64(salt)}$${bytesToB64(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations <= 0) return false;
+  const salt = b64ToBytes(parts[2] ?? "");
+  const expected = parts[3] ?? "";
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    key,
+    256,
+  );
+  const actual = bytesToB64(new Uint8Array(bits));
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) {
+    diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export const Actions = {
   // ---------------------------------------------------------- clínicas
   listClinics: defineAction({
@@ -319,10 +389,12 @@ export const Actions = {
       specialty: z.string().trim().max(80).default(""),
       city: z.string().trim().max(80).default(""),
       websiteUrl: z.string().trim().max(400).default(""),
+      password: z.string().min(6).max(120).optional(),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const passwordHash = args.password ? await hashPassword(args.password) : "";
       const result = await db
         .insert(schema.clinics)
         .values({
@@ -333,12 +405,107 @@ export const Actions = {
           specialty: args.specialty,
           city: args.city,
           websiteUrl: args.websiteUrl,
+          passwordHash,
         })
         .returning({ id: schema.clinics.id });
       const inserted = result[0];
       if (!inserted) throw new Error("Não foi possível cadastrar a clínica.");
       ctx.invalidateQueries();
       return { id: inserted.id };
+    },
+  }),
+
+  registerClinic: defineAction({
+    description:
+      "Cadastro simples da clínica na página de login/cadastro: nome, e-mail e senha. Cria a conta e já deixa entrar no painel.",
+    request: z.object({
+      name: z.string().trim().min(1, "Informe o nome da clínica.").max(120),
+      ownerName: z.string().trim().max(120).default(""),
+      email: z.string().trim().email("Informe um e-mail válido.").max(160),
+      phone: z.string().trim().max(40).default(""),
+      password: z.string().min(6, "A senha precisa ter pelo menos 6 caracteres.").max(120),
+    }),
+    response: z.object({ id: z.number(), name: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.clinics);
+      const clash = existing.find(
+        (c) =>
+          c.email.trim() !== "" &&
+          c.email.trim().toLowerCase() === args.email.trim().toLowerCase(),
+      );
+      if (clash) {
+        throw new Error(
+          "Este e-mail já está cadastrado. Use a aba Entrar para acessar a sua conta.",
+        );
+      }
+      const passwordHash = await hashPassword(args.password);
+      const result = await db
+        .insert(schema.clinics)
+        .values({
+          name: args.name,
+          ownerName: args.ownerName,
+          email: args.email,
+          phone: args.phone,
+          passwordHash,
+        })
+        .returning({ id: schema.clinics.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível criar a conta. Tente de novo.");
+      ctx.invalidateQueries();
+      return { id: inserted.id, name: args.name };
+    },
+  }),
+
+  loginClinic: defineAction({
+    description:
+      "Login simples da clínica com e-mail e senha. Clínicas antigas sem senha gravada definem a senha neste primeiro login.",
+    request: z.object({
+      email: z.string().trim().min(3).max(160),
+      password: z.string().min(1).max(120),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      clinic: z.object({ id: z.number(), name: z.string() }),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; clinic: { id: number; name: string } }> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.clinics);
+      const clinic = rows.find(
+        (c) =>
+          c.email.trim() !== "" &&
+          c.email.trim().toLowerCase() === args.email.trim().toLowerCase(),
+      );
+      if (!clinic) {
+        throw new Error("E-mail ou senha incorretos. Confira e tente de novo.");
+      }
+      if (clinic.status === "bloqueada") {
+        throw new Error(
+          "Esta clínica está bloqueada no momento. Fale com a equipe da MS para regularizar o acesso.",
+        );
+      }
+      if (clinic.passwordHash) {
+        const valid = await verifyPassword(args.password, clinic.passwordHash);
+        if (!valid) {
+          throw new Error("E-mail ou senha incorretos. Confira e tente de novo.");
+        }
+      } else {
+        // Clínica cadastrada antes das senhas: o primeiro login define a senha.
+        if (args.password.length < 6) {
+          throw new Error(
+            "Esta é a sua primeira entrada: crie uma senha com pelo menos 6 caracteres.",
+          );
+        }
+        const hash = await hashPassword(args.password);
+        await db
+          .update(schema.clinics)
+          .set({ passwordHash: hash })
+          .where(eq(schema.clinics.id, clinic.id));
+      }
+      return { ok: true, clinic: { id: clinic.id, name: clinic.name } };
     },
   }),
 
@@ -684,6 +851,96 @@ export const Actions = {
         owners,
         monthlyRevenueCents: mrr,
         payingClinics: paying.length,
+      };
+    },
+  }),
+
+  setOwnerAccess: defineAction({
+    description:
+      "Define ou atualiza o acesso de Super Admin de um dono da MS (e-mail de login + senha), gravando somente o hash da senha.",
+    request: z.object({
+      owners: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1).max(80),
+            email: z.string().trim().email().max(160),
+            password: z.string().min(4).max(120),
+          }),
+        )
+        .min(1)
+        .max(4),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.owners);
+      for (const o of args.owners) {
+        const hash = await hashPassword(o.password);
+        const existing = rows.find(
+          (r) => r.name.trim().toLowerCase() === o.name.trim().toLowerCase(),
+        );
+        if (existing) {
+          await db
+            .update(schema.owners)
+            .set({ email: o.email, passwordHash: hash })
+            .where(eq(schema.owners.id, existing.id));
+        } else {
+          await db.insert(schema.owners).values({
+            name: o.name,
+            sharePercent: 50,
+            email: o.email,
+            passwordHash: hash,
+          });
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  loginAdmin: defineAction({
+    description:
+      "Login do Super Admin: confere o e-mail e a senha de um dono da MS contra o hash gravado e devolve o dono que entrou.",
+    request: z.object({
+      email: z.string().trim().min(3).max(160),
+      password: z.string().min(1).max(120),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      owner: z.object({
+        id: z.number(),
+        name: z.string(),
+        sharePercent: z.number(),
+      }),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      owner: { id: number; name: string; sharePercent: number };
+    }> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.owners);
+      const owner = rows.find(
+        (r) =>
+          r.email.trim() !== "" &&
+          r.email.trim().toLowerCase() === args.email.trim().toLowerCase(),
+      );
+      if (!owner || !owner.passwordHash) {
+        throw new Error("E-mail ou senha incorretos. Confira e tente de novo.");
+      }
+      const valid = await verifyPassword(args.password, owner.passwordHash);
+      if (!valid) {
+        throw new Error("E-mail ou senha incorretos. Confira e tente de novo.");
+      }
+      return {
+        ok: true,
+        owner: {
+          id: owner.id,
+          name: owner.name,
+          sharePercent: owner.sharePercent,
+        },
       };
     },
   }),

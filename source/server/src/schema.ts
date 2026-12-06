@@ -28,6 +28,10 @@ export const clinics = sqliteTable("clinics", {
   // points live here so nothing needs reshaping when it is linked.
   stripeStatus: text("stripe_status").notNull().default("a_conectar"),
   stripeCustomerId: text("stripe_customer_id"),
+  // Senha de acesso da clínica ao painel — só o HASH PBKDF2 fica gravado,
+  // nunca a senha em texto. Clínicas antigas sem hash definem a senha no
+  // primeiro login (ver loginClinic).
+  passwordHash: text("password_hash").notNull().default(""),
   attendantName: text("attendant_name").notNull().default("Maria"),
   // Free-text knowledge extracted from the clinic's official website.
   knowledge: text("knowledge").notNull().default(""),
@@ -59,6 +63,10 @@ export const owners = sqliteTable("owners", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull(),
   sharePercent: integer("share_percent").notNull().default(50),
+  // Acesso próprio de Super Admin (separado do SaaS das clínicas):
+  // e-mail de login + HASH da senha. A senha em si nunca é gravada.
+  email: text("email").notNull().default(""),
+  passwordHash: text("password_hash").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
