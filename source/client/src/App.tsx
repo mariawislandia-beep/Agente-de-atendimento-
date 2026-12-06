@@ -232,8 +232,15 @@ function ChatPreview() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [step]);
   return (
-    <div className="ms-glow w-full max-w-sm rounded-3xl border border-white/30 bg-white/95 p-4 shadow-2xl dark:bg-[#0d2a1f]/95">
-      <div className="mb-3 flex items-center gap-3 border-b border-[var(--border)] pb-3">
+    <div className="ms-scene w-full max-w-sm">
+    <div className="ms-card-3d relative w-full rounded-3xl border border-white/30 bg-white/95 p-4 dark:bg-[#0d2a1f]/95">
+      <div className="ms-chip-3d absolute -top-4 right-3 z-10 flex items-center gap-1.5 rounded-full bg-[#b8e62e] px-3 py-1.5 text-xs font-bold text-[#052e22] shadow-lg" aria-hidden>
+        <BellRing size={13} aria-hidden /> Lembrete 1h antes
+      </div>
+      <div className="ms-chip-3d ms-chip-3d-2 absolute -bottom-4 left-3 z-10 flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-bold text-[#064e3b] shadow-lg ring-1 ring-black/5" aria-hidden>
+        <Check size={13} aria-hidden /> Consulta agendada
+      </div>
+      <div className="ms-layer-3d mb-3 flex items-center gap-3 border-b border-[var(--border)] pb-3">
         <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent)] text-white">
           <Bot size={20} aria-hidden />
         </span>
@@ -262,6 +269,7 @@ function ChatPreview() {
         Exemplo de conversa do agente com um paciente
       </p>
     </div>
+    </div>
   );
 }
 
@@ -284,10 +292,10 @@ function SalesPage({
             <p className="font-display text-sm font-bold uppercase tracking-[0.2em] text-[#b8e62e]">
               Atendimento automático para clínicas
             </p>
-            <h1 className="font-display mt-4 text-[2rem] font-extrabold leading-[1.12] min-[420px]:text-4xl md:text-5xl md:leading-[1.08]">
+            <h1 className="font-display mt-4 text-[1.85rem] font-extrabold leading-[1.14] min-[420px]:text-4xl md:text-5xl md:leading-[1.08]">
               Sua clínica atendendo no WhatsApp{" "}
-              <span className="ms-shimmer-text whitespace-nowrap">24 horas</span>, sem
-              você precisar responder ninguém.
+              <span className="ms-h24 whitespace-nowrap">24 horas</span>, sem você
+              precisar responder ninguém.
             </h1>
             <p className="mt-5 max-w-md text-lg text-emerald-50/90">
               O agente conhece sua clínica pelo site oficial e pelo seu painel:
@@ -346,9 +354,13 @@ function SalesPage({
               title: "3 · Ninguém esquece, ninguém some",
               text: "Lembrete 1 dia antes e 1 hora antes de cada consulta. E quem está inativo recebe um convite de retorno com ajuda para remarcar. Sua agenda cheia, sem esforço manual.",
             },
-          ].map((f) => (
-            <article key={f.title} className="rounded-3xl bg-[var(--surface)] p-6 shadow-sm ring-1 ring-[var(--border)]">
-              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-2)] text-[var(--accent)]">
+          ].map((f, i) => (
+            <article
+              key={f.title}
+              className="ms-rise ms-tilt ms-card-pop rounded-3xl bg-[var(--surface)] p-6 ring-1 ring-[var(--border)]"
+              style={{ animationDelay: `${i * 0.14}s` }}
+            >
+              <span className="ms-layer-3d flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-2)] text-[var(--accent)] shadow-md">
                 <f.icon size={24} aria-hidden />
               </span>
               <h3 className="font-display mt-4 text-lg font-bold text-[var(--text)]">{f.title}</h3>
@@ -388,8 +400,12 @@ function SalesPage({
               { icon: PiggyBank, label: "Faturamento", value: "somado p/ você" },
               { icon: CalendarClock, label: "Lembretes", value: "1 dia e 1 hora antes" },
               { icon: Sparkles, label: "Reativação", value: "inativos de volta" },
-            ].map((c) => (
-              <div key={c.label} className="rounded-3xl bg-[var(--surface)] p-5 shadow-sm ring-1 ring-[var(--border)]">
+            ].map((c, i) => (
+              <div
+                key={c.label}
+                className="ms-rise ms-tilt ms-card-pop rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]"
+                style={{ animationDelay: `${i * 0.12}s` }}
+              >
                 <c.icon className="text-[var(--accent)]" size={22} aria-hidden />
                 <p className="font-display mt-3 font-bold text-[var(--text)]">{c.label}</p>
                 <p className="text-sm text-[var(--dim)]">{c.value}</p>
@@ -399,21 +415,57 @@ function SalesPage({
         </div>
       </section>
 
-      {/* COMEÇAR — simples: vai para login / cadastro */}
-      <section id="comecar" className="mx-auto max-w-xl px-4 py-14 text-center">
-        <h2 className="font-display text-2xl font-bold text-[var(--text)] md:text-3xl">
-          Pronto para começar?
-        </h2>
-        <p className="mt-2 text-[var(--dim)]">
-          Crie a conta da sua clínica em menos de um minuto — ou entre se você já tem conta.
-        </p>
-        <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:justify-center">
-          <button type="button" onClick={onSignup} className={`${btnPrimary} px-6 py-3 text-base`}>
-            Criar conta — R$ 75/mês <ArrowRight size={18} aria-hidden />
-          </button>
-          <button type="button" onClick={onLogin} className={`${btnGhost} px-6 py-3 text-base`}>
-            Já tenho conta — Entrar
-          </button>
+      {/* COMEÇAR — cartão de preço 3D: vai para login / cadastro */}
+      <section id="comecar" className="relative overflow-hidden py-16">
+        <div className="ms-orb ms-orb-b left-[8%] top-[6%] h-52 w-52 bg-[#0aa06e] opacity-20" aria-hidden />
+        <div className="ms-orb ms-orb-a bottom-[4%] right-[10%] h-56 w-56 bg-[#b8e62e] opacity-15" aria-hidden />
+        <div className="ms-scene relative mx-auto max-w-xl px-4">
+          <div className="ms-card-3d relative overflow-hidden rounded-[2rem] border border-white/25 bg-[var(--accent-deep)] p-7 text-center text-white sm:p-9">
+            <div className="ms-orb ms-orb-a right-[-40px] top-[-50px] h-44 w-44 bg-[#b8e62e] opacity-25" aria-hidden />
+            <div className="relative">
+              <h2 className="font-display text-2xl font-bold md:text-3xl">
+                Pronto para começar?
+              </h2>
+              <p className="mx-auto mt-2 max-w-sm text-emerald-50/85">
+                Crie a conta da sua clínica em menos de um minuto — ou entre se você já tem conta.
+              </p>
+              <p className="font-display mt-6 text-5xl font-extrabold">
+                R$ 75<span className="text-xl font-bold text-emerald-100">/mês</span>
+              </p>
+              <p className="text-sm text-emerald-100/80">por clínica · cancele quando quiser</p>
+              <ul className="mx-auto mt-6 max-w-sm space-y-2.5 text-left text-emerald-50/95">
+                {[
+                  "Atendimento automático no WhatsApp, 24 horas",
+                  "Lembretes 1 dia e 1 hora antes de cada consulta",
+                  "Reativação de clientes inativos",
+                  "Painel completo da clínica, com as suas regras",
+                ].map((t) => (
+                  <li key={t} className="flex gap-2.5">
+                    <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#b8e62e] text-[#052e22]">
+                      <Check size={12} aria-hidden />
+                    </span>
+                    <span>{t}</span>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-7 flex flex-col gap-3 sm:flex-row sm:justify-center">
+                <button
+                  type="button"
+                  onClick={onSignup}
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#b8e62e] px-6 py-3 font-display text-base font-bold text-[#052e22] shadow-[0_14px_30px_-10px_rgba(184,230,46,0.7)] transition hover:brightness-110"
+                >
+                  Criar conta <ArrowRight size={18} aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogin}
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl border border-white/40 px-6 py-3 font-display text-base font-bold text-white transition hover:bg-white/10"
+                >
+                  Já tenho conta — Entrar
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -3260,18 +3312,6 @@ export function App() {
             <span className="hidden sm:inline">Atendimento p/ clínicas</span>
           </button>
           <nav className="ml-auto flex min-w-0 flex-nowrap items-center gap-1.5 sm:gap-2" aria-label="Navegação principal">
-            <button
-              type="button"
-              onClick={() => setView({ kind: "vendas" })}
-              aria-pressed={view.kind === "vendas"}
-              className={`ms-float-btn whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-bold ring-1 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:px-4 sm:py-2 sm:text-base ${
-                view.kind === "vendas"
-                  ? "bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] text-white ring-white/40"
-                  : "bg-[var(--surface)]/70 text-[var(--text)] ring-[var(--border)] backdrop-blur"
-              }`}
-            >
-              Página de vendas
-            </button>
             <button
               type="button"
               onClick={() => setView({ kind: "auth", tab: "entrar" })}

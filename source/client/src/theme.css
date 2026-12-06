@@ -124,10 +124,77 @@ body {
   animation: ms-shimmer 5s linear infinite;
 }
 
+/* "24 horas" do herói: cor SÓLIDA lima de alto contraste sobre o verde
+   escuro, com brilho — nunca some no fundo como o degradê animado. */
+.ms-h24 {
+  color: #d9f99d;
+  text-shadow:
+    0 0 18px rgba(184, 230, 46, 0.65),
+    0 0 42px rgba(184, 230, 46, 0.35),
+    0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+/* ---------- cartões 3D da página de vendas ---------- */
+@keyframes ms-tilt-float {
+  0%, 100% { transform: rotateX(5deg) rotateY(-7deg) translateY(0); }
+  50% { transform: rotateX(1deg) rotateY(-2deg) translateY(-10px); }
+}
+@keyframes ms-chip-float {
+  0%, 100% { transform: translateZ(52px) translateY(0); }
+  50% { transform: translateZ(52px) translateY(-7px); }
+}
+.ms-scene { perspective: 1200px; }
+.ms-card-3d {
+  transform-style: preserve-3d;
+  animation: ms-tilt-float 7.5s ease-in-out infinite;
+  box-shadow:
+    0 34px 60px -22px rgba(0, 0, 0, 0.55),
+    0 12px 24px -12px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+.ms-chip-3d {
+  transform: translateZ(52px);
+  animation: ms-chip-float 5.5s ease-in-out infinite;
+}
+.ms-chip-3d-2 { animation-delay: 1.4s; }
+.ms-layer-3d { transform: translateZ(30px); }
+/* Cartões claros que inclinam em 3D ao passar o mouse / tocar e ganham
+   sombra profunda — profundidade real, sem achatar o conteúdo. */
+.ms-tilt {
+  transform-style: preserve-3d;
+  transition: transform 0.5s cubic-bezier(0.2, 0.8, 0.25, 1), box-shadow 0.5s ease;
+}
+.ms-card-pop {
+  box-shadow:
+    0 20px 38px -18px rgba(6, 78, 59, 0.35),
+    0 5px 12px -6px rgba(6, 78, 59, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+@media (hover: hover) {
+  .ms-tilt:hover {
+    transform: perspective(950px) rotateX(5deg) rotateY(-6deg) translateY(-6px);
+    box-shadow:
+      0 34px 54px -20px rgba(6, 78, 59, 0.45),
+      0 10px 20px -10px rgba(6, 78, 59, 0.25),
+      inset 0 1px 0 rgba(255, 255, 255, 0.6);
+  }
+}
+@media (prefers-color-scheme: dark) {
+  .ms-card-pop {
+    box-shadow:
+      0 20px 38px -18px rgba(0, 0, 0, 0.65),
+      0 5px 12px -6px rgba(0, 0, 0, 0.5),
+      inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .ms-orb-a, .ms-orb-b, .ms-rise, .ms-glow, .ms-shimmer-text, .ms-float-btn {
+  .ms-orb-a, .ms-orb-b, .ms-rise, .ms-glow, .ms-shimmer-text, .ms-float-btn,
+  .ms-card-3d, .ms-chip-3d {
     animation: none;
   }
+  .ms-card-3d { transform: none; }
+  .ms-chip-3d { transform: none; }
 }
 
 /* Phone tap targets: at least 32px tall. */
