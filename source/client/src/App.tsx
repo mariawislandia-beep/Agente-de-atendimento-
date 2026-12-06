@@ -125,6 +125,31 @@ const btnGhost =
 const btnDanger =
   "inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--danger)] px-3 py-2 font-semibold text-white transition hover:brightness-110 disabled:opacity-50";
 
+// Mensagem mostrada quando o servidor da MS não responde — por exemplo na
+// cópia só de vitrine publicada na Vercel, que é estática e não tem o
+// servidor de ações: lá o POST ./actions volta 405 e NENHUM login funciona.
+// Sem esta tradução o SDK exibe o fallback genérico em inglês
+// ("Something went wrong. Please try again."), que não explica nada.
+const SEM_SERVIDOR_MSG =
+  "Não foi possível falar com o servidor da MS, então o login não funcionou. Se você abriu a MS pelo endereço público da Vercel (só a vitrine, sem servidor), entre pelo endereço oficial da MS que a equipe te passou — é lá que o login funciona.";
+
+const SDK_FALLBACK_MSGS = new Set([
+  "Something went wrong. Please try again.",
+  "The app is busy right now. Please try again in a moment.",
+  "The app could not confirm the result. Reload to check your changes before trying again.",
+  "This isn't available while the app is shared.",
+]);
+
+// Erros que a própria ação lançou (senha incorreta, clínica bloqueada etc.)
+// já vêm em português do servidor e passam direto; só os fallbacks de
+// transporte do SDK viram a explicação de conexão acima.
+function friendlyAuthError(e: unknown, fallback: string): string {
+  if (e instanceof Error) {
+    return SDK_FALLBACK_MSGS.has(e.message) ? SEM_SERVIDOR_MSG : e.message;
+  }
+  return fallback;
+}
+
 function Field({
   label,
   children,
@@ -415,9 +440,10 @@ function AdminAccessBlock({
     onSuccess: () => onSuccess(owner.name),
     onError: (e) =>
       setError(
-        e instanceof Error
-          ? e.message
-          : "Não foi possível entrar. Confira e-mail e senha e tente de novo.",
+        friendlyAuthError(
+          e,
+          "Não foi possível entrar. Confira e-mail e senha e tente de novo.",
+        ),
       ),
   });
   const submit = (ev: FormEvent) => {
@@ -439,7 +465,7 @@ function AdminAccessBlock({
     <form
       onSubmit={submit}
       className="rounded-2xl bg-white/10 p-4 ring-1 ring-white/15"
-      aria-label={`Acesso do Super Admin — ${owner.name}`}
+      aria-label={`Acesso do dono — ${owner.name}`}
     >
       <p className="font-display flex items-center gap-2 font-bold text-white">
         <Crown size={16} aria-hidden className="text-[#b8e62e]" />
@@ -540,7 +566,7 @@ function AuthPage({
       void queryClient.invalidateQueries({ queryKey: ["clinics"] });
       onClinicLogin(res.clinic.id);
     },
-    onError: (e) => setLoginError(e instanceof Error ? e.message : "Não foi possível entrar. Confira e-mail e senha."),
+    onError: (e) => setLoginError(friendlyAuthError(e, "Não foi possível entrar. Confira e-mail e senha.")),
   });
 
   const registerMut = useMutation({
@@ -549,7 +575,7 @@ function AuthPage({
       void queryClient.invalidateQueries({ queryKey: ["clinics"] });
       onClinicLogin(res.id);
     },
-    onError: (e) => setRegError(e instanceof Error ? e.message : "Não foi possível criar a conta. Tente de novo."),
+    onError: (e) => setRegError(friendlyAuthError(e, "Não foi possível criar a conta. Tente de novo.")),
   });
 
   const submitLogin = (ev: FormEvent) => {
@@ -661,16 +687,17 @@ function AuthPage({
       {/* Super Admin — separado, discreto, só dos donos da MS */}
       <div className="mt-8 border-t border-[var(--border)] pt-5 text-center">
         <button type="button" onClick={() => setShowAdmin((v) => !v)} aria-expanded={showAdmin} className="inline-flex items-center gap-2 text-sm font-bold text-[var(--dim)] underline-offset-4 hover:underline">
-          <ShieldCheck size={15} aria-hidden /> Acesso dos donos da MS — Super Admin
+          <ShieldCheck size={15} aria-hidden /> Acesso dos donos da MS
         </button>
         {showAdmin && (
           <section className="mt-4 rounded-3xl bg-[var(--accent-deep)] p-5 text-left text-white" aria-labelledby="login-admin-titulo">
             <h2 id="login-admin-titulo" className="font-display flex items-center gap-2 text-base font-bold">
-              Super Admin <Lock size={14} aria-hidden className="text-[#b8e62e]" />
+              Donos da MS <Lock size={14} aria-hidden className="text-[#b8e62e]" />
             </h2>
             <p className="mt-1 text-sm text-emerald-50/85">Área restrita, separada do acesso das clínicas. Um acesso para cada dono, com e-mail e senha próprios.</p>
             <div className="mt-4 space-y-4">
               {owners.isPending && <p className="text-sm text-emerald-50/80">Carregando os acessos dos donos…</p>}
+              {owners.isError && <p className="text-sm font-semibold text-amber-200">{SEM_SERVIDOR_MSG}</p>}
               {(owners.data?.owners ?? []).map((o) => (
                 <AdminAccessBlock key={o.id} owner={o} onSuccess={onAdminLogin} />
               ))}
@@ -837,7 +864,7 @@ function SuperAdmin({
   return (
     <main className="mx-auto max-w-6xl px-4 py-8">
       <h1 className="font-display text-2xl font-bold text-[var(--text)] md:text-3xl">
-        Super admin — todas as clínicas
+        Painel dos donos — todas as clínicas
       </h1>
       <p className="mt-1 text-[var(--dim)]">
         Você é a dona da MS: acompanhe, ative, bloqueie e defina o plano de cada clínica.
@@ -845,7 +872,7 @@ function SuperAdmin({
       {adminName && (
         <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-2)] px-3 py-1 text-sm font-bold text-[var(--text)]">
           <ShieldCheck size={14} aria-hidden className="text-[var(--accent)]" />
-          Sessão do Super Admin: {adminName}
+          Sessão do dono: {adminName}
         </p>
       )}
 
@@ -862,7 +889,7 @@ function SuperAdmin({
             >
               mariawislandia-beep/Agente-de-atendimento-
             </a>{" "}
-            — repositório só da MS, separado do MW. O código da MS já está preparado para subir na branch <strong className="text-[var(--text)]">main</strong>: a interface pronta (página de vendas, painéis e super admin), a configuração de publicação (<strong className="text-[var(--text)]">vercel.json</strong>) e o código-fonte completo em <strong className="text-[var(--text)]">source/</strong>.
+            — repositório só da MS, separado do MW. O código da MS já está preparado para subir na branch <strong className="text-[var(--text)]">main</strong>: a interface pronta (página de vendas e painéis), a configuração de publicação (<strong className="text-[var(--text)]">vercel.json</strong>) e o código-fonte completo em <strong className="text-[var(--text)]">source/</strong>.
           </li>
           <li>
             Projeto de produção na Vercel: <strong className="text-[var(--text)]">ms-maria-wislandia</strong>, na mesma conta/time do projeto MW (mw-maria-wislandia). Endereço de produção:{" "}
@@ -875,6 +902,9 @@ function SuperAdmin({
               ms-maria-wislandia.vercel.app
             </a>{" "}
             Quando a ligação estiver concluída, cada atualização enviada ao repositório publica em produção automaticamente.
+          </li>
+          <li>
+            <strong className="text-[var(--text)]">Login na Vercel:</strong> o endereço da Vercel publica só a interface (arquivos estáticos) — lá não roda o servidor da MS, então nenhum login funciona nesse endereço (verificado em 06/12/2026: o servidor de ações responde 405 na Vercel). Os logins — da clínica e dos donos — funcionam no endereço da MS servido com o servidor e o banco de dados. Para o login passar a funcionar também no domínio da Vercel, o servidor da MS precisa ser publicado na Vercel junto com a interface.
           </li>
           <li>
             <strong className="text-[var(--text)]">Faltam 2 liberações suas para concluir a ligação</strong> (tentado em 06/12/2026, os dois serviços recusaram por falta delas):
@@ -3082,7 +3112,7 @@ function SettingsTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
 function ClinicPanel({
   clinicId,
   onExit,
-  exitLabel = "Voltar ao super admin",
+  exitLabel = "Voltar ao painel dos donos",
 }: {
   clinicId: number;
   onExit: () => void;
@@ -3116,7 +3146,7 @@ function ClinicPanel({
       {panel.isPending && <p className="text-[var(--dim)]">Carregando o painel da clínica…</p>}
       {panel.error && (
         <p role="alert" className="font-semibold text-[var(--danger)]">
-          Não foi possível carregar esta clínica. Ela pode ter sido excluída no super admin.
+          Não foi possível carregar esta clínica. Ela pode ter sido excluída no painel dos donos.
         </p>
       )}
       {data && (
@@ -3147,7 +3177,7 @@ function ClinicPanel({
             </button>
             {data.clinic.status === "bloqueada" && (
               <p className="w-full text-sm font-semibold text-[var(--danger)]">
-                Clínica bloqueada no super admin: o agente não atende enquanto estiver bloqueada.
+                Clínica bloqueada no painel dos donos: o agente não atende enquanto estiver bloqueada.
               </p>
             )}
           </div>
@@ -3293,7 +3323,7 @@ export function App() {
           clinicId={view.clinicId}
           exitLabel={
             view.from === "admin"
-              ? "Voltar ao super admin"
+              ? "Voltar ao painel dos donos"
               : view.from === "auth"
                 ? "Voltar ao login"
                 : "Voltar à página de vendas"
