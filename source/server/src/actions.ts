@@ -2,11 +2,13 @@
 //
 // Three surfaces share this backend:
 //  - Página de vendas: createClinic (cadastro da clínica, status trial)
-//  - Página de login: a clínica entra no SaaS com o e-mail cadastrado;
-//    separado dela, o Super Admin tem DOIS acessos próprios — um para
-//    cada dono da MS (Maria e Samuel) — via loginAdmin, que confere
-//    e-mail + senha contra o HASH PBKDF2 gravado em owners.password_hash
-//    (setOwnerAccess grava só o hash; a senha nunca fica em texto).
+//  - Página de login: UM login só para todo mundo, no mesmo formulário —
+//    a ação `login` confere o e-mail + senha primeiro contra os donos da
+//    MS (Maria e Samuel, HASH PBKDF2 em owners.password_hash, gravado por
+//    setOwnerAccess) e depois contra as clínicas; quem entra como dono
+//    cai no painel dos donos, quem entra como clínica cai no painel dela.
+//    (loginClinic e loginAdmin continuam existindo para compatibilidade;
+//    a senha nunca fica em texto, só o hash.)
 //  - Super admin (donos da MS): listClinics, setClinicStatus,
 //    setClinicBilling — gerencia todas as clínicas
 //  - Painel da clínica: dashboard, serviços, planos, pacientes,
@@ -942,6 +944,101 @@ export const Actions = {
           sharePercent: owner.sharePercent,
         },
       };
+    },
+  }),
+
+  login: defineAction({
+    description:
+      "Login único da MS, no mesmo formulário da página de login: confere o e-mail e a senha contra os donos da MS e contra as clínicas e devolve quem entrou (dono ou clínica).",
+    request: z.object({
+      email: z.string().trim().min(3).max(160),
+      password: z.string().min(1).max(120),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      kind: z.enum(["dono", "clinica"]),
+      clinic: z.object({ id: z.number(), name: z.string() }).nullable(),
+      owner: z
+        .object({
+          id: z.number(),
+          name: z.string(),
+          sharePercent: z.number(),
+        })
+        .nullable(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      kind: "dono" | "clinica";
+      clinic: { id: number; name: string } | null;
+      owner: { id: number; name: string; sharePercent: number } | null;
+    }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.trim().toLowerCase();
+      // 1) Donos da MS — mesmo e-mail + senha do acesso dos donos.
+      const ownerRows = await db.select().from(schema.owners);
+      const owner = ownerRows.find(
+        (r) => r.email.trim() !== "" && r.email.trim().toLowerCase() === email,
+      );
+      if (owner && owner.passwordHash) {
+        const valid = await verifyPassword(args.password, owner.passwordHash);
+        if (valid) {
+          return {
+            ok: true,
+            kind: "dono",
+            clinic: null,
+            owner: {
+              id: owner.id,
+              name: owner.name,
+              sharePercent: owner.sharePercent,
+            },
+          };
+        }
+      }
+      // 2) Clínicas — mesmas regras do loginClinic (bloqueio e primeira
+      // entrada definindo a senha das clínicas antigas).
+      const clinicRows = await db.select().from(schema.clinics);
+      const clinic = clinicRows.find(
+        (c) => c.email.trim() !== "" && c.email.trim().toLowerCase() === email,
+      );
+      if (clinic) {
+        if (clinic.status === "bloqueada") {
+          throw new Error(
+            "Esta clínica está bloqueada no momento. Fale com a equipe da MS para regularizar o acesso.",
+          );
+        }
+        if (clinic.passwordHash) {
+          const valid = await verifyPassword(
+            args.password,
+            clinic.passwordHash,
+          );
+          if (!valid) {
+            throw new Error(
+              "E-mail ou senha incorretos. Confira e tente de novo.",
+            );
+          }
+        } else {
+          if (args.password.length < 6) {
+            throw new Error(
+              "Esta é a sua primeira entrada: crie uma senha com pelo menos 6 caracteres.",
+            );
+          }
+          const hash = await hashPassword(args.password);
+          await db
+            .update(schema.clinics)
+            .set({ passwordHash: hash })
+            .where(eq(schema.clinics.id, clinic.id));
+        }
+        return {
+          ok: true,
+          kind: "clinica",
+          clinic: { id: clinic.id, name: clinic.name },
+          owner: null,
+        };
+      }
+      throw new Error("E-mail ou senha incorretos. Confira e tente de novo.");
     },
   }),
 

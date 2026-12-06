@@ -15,7 +15,6 @@ CalendarPlus,
 Check,
 ChevronRight,
 Clock3,
-CreditCard,
 Crown,
 ExternalLink,
 Eye,
@@ -474,113 +473,11 @@ function SalesPage({
 
 /* --------------------------------------------------------------- login */
 
-// Um acesso de Super Admin por dono da MS (Maria e Samuel). Cada bloco tem
-// e-mail e senha próprios; a senha vai para o servidor, que confere contra
-// o hash gravado — a senha nunca aparece em texto em tela nenhuma.
-function AdminAccessBlock({
-  owner,
-  onSuccess,
-}: {
-  owner: { id: number; name: string; sharePercent: number };
-  onSuccess: (ownerName: string) => void;
-}) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-  const login = useMutation({
-    mutationFn: (args: { email: string; password: string }) => api.loginAdmin(args),
-    onSuccess: () => onSuccess(owner.name),
-    onError: (e) =>
-      setError(
-        friendlyAuthError(
-          e,
-          "Não foi possível entrar. Confira e-mail e senha e tente de novo.",
-        ),
-      ),
-  });
-  const submit = (ev: FormEvent) => {
-    ev.preventDefault();
-    if (!email.trim()) {
-      setError("Informe o seu e-mail de dono.");
-      return;
-    }
-    if (!password) {
-      setError("Informe a sua senha.");
-      return;
-    }
-    setError("");
-    login.mutate({ email: email.trim(), password });
-  };
-  const darkInput =
-    "w-full rounded-xl border border-white/25 bg-white/10 px-3 py-2 text-base text-white placeholder:text-emerald-100/50 outline-none focus:border-[#b8e62e]";
-  return (
-    <form
-      onSubmit={submit}
-      className="rounded-2xl bg-white/10 p-4 ring-1 ring-white/15"
-      aria-label={`Acesso do dono — ${owner.name}`}
-    >
-      <p className="font-display flex items-center gap-2 font-bold text-white">
-        <Crown size={16} aria-hidden className="text-[#b8e62e]" />
-        {owner.name}
-        <span className="text-xs font-semibold text-emerald-50/75">
-          dono(a) da MS · {owner.sharePercent}% da receita
-        </span>
-      </p>
-      <div className="mt-3 space-y-3">
-        <div>
-          <label htmlFor={`admin-email-${owner.id}`} className="mb-1 block text-sm font-semibold text-white">
-            E-mail
-          </label>
-          <input
-            {...FIELDS.loginAdmin.email}
-            id={`admin-email-${owner.id}`}
-            type="email"
-            className={darkInput}
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="seu e-mail de dono"
-            autoComplete="username"
-          />
-        </div>
-        <div>
-          <label htmlFor={`admin-senha-${owner.id}`} className="mb-1 block text-sm font-semibold text-white">
-            Senha
-          </label>
-          <input
-            {...FIELDS.loginAdmin.password}
-            id={`admin-senha-${owner.id}`}
-            type="password"
-            className={darkInput}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="••••••••"
-            autoComplete="current-password"
-          />
-        </div>
-        {error && (
-          <p role="alert" className="rounded-xl bg-red-500/20 px-3 py-2 text-sm font-semibold text-red-100">
-            {error}
-          </p>
-        )}
-        <button
-          type="submit"
-          disabled={login.isPending}
-          className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#b8e62e] px-4 py-2.5 font-display text-base font-bold text-[#052e22] transition hover:brightness-110 disabled:opacity-50"
-        >
-          {login.isPending ? "Entrando…" : `Entrar como ${owner.name}`}
-          <ArrowRight size={18} aria-hidden />
-        </button>
-      </div>
-    </form>
-  );
-}
-
-// Página de login do SaaS: UM lugar de entrada, acessos separados.
-// À esquerda, a clínica entra no painel dela (o SaaS) usando o e-mail
-// cadastrado da clínica. À direita, numa área separada e restrita, ficam os
-// DOIS acessos de Super Admin — um para cada dono da MS (Maria e Samuel),
-// cada um com seu e-mail e sua senha. O Super Admin não aparece mais
-// misturado na navegação do SaaS: ele vive só aqui.
+// Página de login do SaaS: UM login só, no mesmo lugar, para todo
+// mundo — a clínica entra no painel dela e os donos da MS (Maria e
+// Samuel) entram no painel deles com o MESMO formulário de e-mail e
+// senha. A ação `login` confere as credenciais dos dois lados e
+// devolve quem entrou; não existe mais formulário separado de dono.
 function AuthPage({
   initialTab,
   onClinicLogin,
@@ -591,10 +488,8 @@ function AuthPage({
   onAdminLogin: (ownerName: string) => void;
 }) {
   const queryClient = useQueryClient();
-  const owners = useQuery({ queryKey: ["owners"], queryFn: () => api.getOwners({}) });
   const [tab, setTab] = useState<"entrar" | "cadastro">(initialTab);
   useEffect(() => { setTab(initialTab); }, [initialTab]);
-  const [showAdmin, setShowAdmin] = useState(false);
 
   // login
   const [loginEmail, setLoginEmail] = useState("");
@@ -612,11 +507,18 @@ function AuthPage({
   const [showRegPw, setShowRegPw] = useState(false);
   const [regError, setRegError] = useState("");
 
+  // Login único: o mesmo formulário serve para a clínica e para os
+  // donos da MS. A ação `login` devolve quem entrou e cada um cai no
+  // seu painel.
   const loginMut = useMutation({
-    mutationFn: (args: { email: string; password: string }) => api.loginClinic(args),
+    mutationFn: (args: { email: string; password: string }) => api.login(args),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["clinics"] });
-      onClinicLogin(res.clinic.id);
+      if (res.kind === "dono" && res.owner) {
+        onAdminLogin(res.owner.name);
+      } else if (res.clinic) {
+        onClinicLogin(res.clinic.id);
+      }
     },
     onError: (e) => setLoginError(friendlyAuthError(e, "Não foi possível entrar. Confira e-mail e senha.")),
   });
@@ -659,7 +561,7 @@ function AuthPage({
           {tab === "entrar" ? "Entrar na sua conta" : "Criar sua conta"}
         </h1>
         <p className="mt-1 text-sm text-[var(--dim)]">
-          {tab === "entrar" ? "Acesse o painel da sua clínica." : "Cadastre sua clínica e acesse o painel. R$ 75/mês por clínica."}
+          {tab === "entrar" ? "Um login só para clínicas e para os donos da MS." : "Cadastre sua clínica e acesse o painel. R$ 75/mês por clínica."}
         </p>
       </div>
 
@@ -677,12 +579,12 @@ function AuthPage({
         {tab === "entrar" ? (
           <form onSubmit={submitLogin} className="space-y-4" aria-label="Formulário de login">
             <Field label="E-mail">
-              <input {...FIELDS.loginClinic.email} type="email" className={inputCls} value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} placeholder="seu@email.com" autoComplete="email" />
+              <input {...FIELDS.login.email} type="email" className={inputCls} value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} placeholder="seu@email.com" autoComplete="email" />
             </Field>
             <div>
               <label htmlFor="login-senha" className={labelCls}>Senha</label>
               <div className="flex gap-2">
-                <input {...FIELDS.loginClinic.password} id="login-senha" type={showLoginPw ? "text" : "password"} className={inputCls} value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} placeholder="Sua senha" autoComplete="current-password" />
+                <input {...FIELDS.login.password} id="login-senha" type={showLoginPw ? "text" : "password"} className={inputCls} value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} placeholder="Sua senha" autoComplete="current-password" />
                 <button type="button" className={btnGhost} onClick={() => setShowLoginPw((v) => !v)} aria-label={showLoginPw ? "Ocultar senha" : "Mostrar senha"}>
                   {showLoginPw ? <EyeOff size={17} aria-hidden /> : <Eye size={17} aria-hidden />}
                 </button>
@@ -733,29 +635,6 @@ function AuthPage({
               <button type="button" onClick={() => switchTab("entrar")} className="font-bold text-[var(--accent)] underline">Entrar</button>
             </p>
           </form>
-        )}
-      </div>
-
-      {/* Super Admin — separado, discreto, só dos donos da MS */}
-      <div className="mt-8 border-t border-[var(--border)] pt-5 text-center">
-        <button type="button" onClick={() => setShowAdmin((v) => !v)} aria-expanded={showAdmin} className="inline-flex items-center gap-2 text-sm font-bold text-[var(--dim)] underline-offset-4 hover:underline">
-          <ShieldCheck size={15} aria-hidden /> Acesso dos donos da MS
-        </button>
-        {showAdmin && (
-          <section className="mt-4 rounded-3xl bg-[var(--accent-deep)] p-5 text-left text-white" aria-labelledby="login-admin-titulo">
-            <h2 id="login-admin-titulo" className="font-display flex items-center gap-2 text-base font-bold">
-              Donos da MS <Lock size={14} aria-hidden className="text-[#b8e62e]" />
-            </h2>
-            <p className="mt-1 text-sm text-emerald-50/85">Área restrita, separada do acesso das clínicas. Um acesso para cada dono, com e-mail e senha próprios.</p>
-            <div className="mt-4 space-y-4">
-              {owners.isPending && <p className="text-sm text-emerald-50/80">Carregando os acessos dos donos…</p>}
-              {owners.isError && <p className="text-sm font-semibold text-amber-200">{SEM_SERVIDOR_MSG}</p>}
-              {(owners.data?.owners ?? []).map((o) => (
-                <AdminAccessBlock key={o.id} owner={o} onSuccess={onAdminLogin} />
-              ))}
-              {owners.data && owners.data.owners.length === 0 && <p className="text-sm text-emerald-50/80">Nenhum acesso de dono configurado ainda.</p>}
-            </div>
-          </section>
         )}
       </div>
     </main>
@@ -809,10 +688,6 @@ function BillingForm({
         />
         Conta vitalícia — acesso para sempre, sem mensalidade e sem bloqueio
       </label>
-      <p className="flex items-center gap-2 text-sm text-[var(--dim)]">
-        <CreditCard size={16} aria-hidden />
-        Stripe: {clinic.stripeStatus === "a_conectar" ? "a conectar (integração feita depois, por sua escolha)" : clinic.stripeStatus}
-      </p>
       {error && <p role="alert" className="text-sm font-semibold text-[var(--danger)]">{error}</p>}
       <div className="flex gap-2">
         <button type="button" className={btnPrimary} disabled={save.isPending} onClick={() => save.mutate()}>
@@ -919,7 +794,7 @@ function SuperAdmin({
         Painel dos donos — todas as clínicas
       </h1>
       <p className="mt-1 text-[var(--dim)]">
-        Você é a dona da MS: acompanhe, ative, bloqueie e defina o plano de cada clínica.
+        Acompanhe, ative, bloqueie e defina o plano de cada clínica.
       </p>
       {adminName && (
         <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-2)] px-3 py-1 text-sm font-bold text-[var(--text)]">
@@ -927,62 +802,6 @@ function SuperAdmin({
           Sessão do dono: {adminName}
         </p>
       )}
-
-      <section className="mt-5 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]" aria-label="Produção e agente de IA">
-        <p className="font-bold text-[var(--text)]">Produção — GitHub → Vercel + agente de IA</p>
-        <ul className="mt-1.5 list-disc space-y-1 pl-5 text-sm text-[var(--dim)]">
-          <li>
-            Repositório da MS no GitHub:{" "}
-            <a
-              href="https://github.com/mariawislandia-beep/Agente-de-atendimento-"
-              target="_blank"
-              rel="noreferrer"
-              className="font-bold text-[var(--accent)] underline"
-            >
-              mariawislandia-beep/Agente-de-atendimento-
-            </a>{" "}
-            — repositório só da MS, separado do MW. O código da MS já está preparado para subir na branch <strong className="text-[var(--text)]">main</strong>: a interface pronta (página de vendas e painéis), a configuração de publicação (<strong className="text-[var(--text)]">vercel.json</strong>) e o código-fonte completo em <strong className="text-[var(--text)]">source/</strong>.
-          </li>
-          <li>
-            Projeto de produção na Vercel: <strong className="text-[var(--text)]">ms-maria-wislandia</strong>, na mesma conta/time do projeto MW (mw-maria-wislandia). Endereço de produção:{" "}
-            <a
-              href="https://ms-maria-wislandia.vercel.app"
-              target="_blank"
-              rel="noreferrer"
-              className="font-bold text-[var(--accent)] underline"
-            >
-              ms-maria-wislandia.vercel.app
-            </a>{" "}
-            Quando a ligação estiver concluída, cada atualização enviada ao repositório publica em produção automaticamente.
-          </li>
-          <li>
-            <strong className="text-[var(--text)]">Login na Vercel:</strong> o endereço da Vercel publica só a interface (arquivos estáticos) — lá não roda o servidor da MS, então nenhum login funciona nesse endereço (verificado em 06/12/2026: o servidor de ações responde 405 na Vercel). Os logins — da clínica e dos donos — funcionam no endereço da MS servido com o servidor e o banco de dados. Para o login passar a funcionar também no domínio da Vercel, o servidor da MS precisa ser publicado na Vercel junto com a interface.
-          </li>
-          <li>
-            <strong className="text-[var(--text)]">Faltam 2 liberações suas para concluir a ligação</strong> (tentado em 06/12/2026, os dois serviços recusaram por falta delas):
-            <ol className="mt-1 list-decimal space-y-1 pl-5">
-              <li>
-                <strong className="text-[var(--text)]">No GitHub:</strong> liberar o repositório <strong className="text-[var(--text)]">Agente-de-atendimento-</strong> para o aplicativo do Muse — hoje o GitHub responde “Resource not accessible by integration” e não deixa subir o código. Abra{" "}
-                <a
-                  href="https://github.com/apps/meta-muse-ai/installations/new"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="font-bold text-[var(--accent)] underline"
-                >
-                  a página de instalação do app
-                </a>
-                , escolha a sua conta e marque o repositório <strong className="text-[var(--text)]">Agente-de-atendimento-</strong>.
-              </li>
-              <li>
-                <strong className="text-[var(--text)]">Na Vercel:</strong> adicionar a conexão com o GitHub — hoje a Vercel responde “You need to add a Login Connection to your GitHub account first”. Na Vercel, abra o projeto <strong className="text-[var(--text)]">ms-maria-wislandia</strong> → <strong className="text-[var(--text)]">Settings → Git → Connect Git Repository</strong> e conecte a sua conta do GitHub (ou em <strong className="text-[var(--text)]">Settings → Login Connections</strong> da conta).
-              </li>
-            </ol>
-            Feitas as duas, o código sobe para o repositório, o repositório fica ligado ao projeto e a Vercel passa a publicar sozinha a cada atualização.
-          </li>
-          <li>Agente: modelos pelo Vercel AI Gateway (endpoint OpenAI-compatible), modelo padrão <strong className="text-[var(--text)]">openai/gpt-4o-mini</strong>, chave em <strong className="text-[var(--text)]">AI_GATEWAY_API_KEY</strong> — a chave fica só nas variáveis de ambiente da Vercel, nunca no código e nunca no painel das clínicas.</li>
-          <li>Isolamento: o agente de cada clínica responde somente com os dados do painel e do site daquela clínica — nunca com dados de outra loja.</li>
-        </ul>
-      </section>
 
       <OwnersSection />
 

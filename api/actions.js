@@ -799,6 +799,55 @@ const Actions = {
     },
   },
 
+  // Login único da MS, no mesmo formulário da página de login: confere o
+  // e-mail e a senha primeiro contra os donos da MS e depois contra as
+  // clínicas, e devolve quem entrou (dono ou clínica). Espelha a ação
+  // `login` de source/server/src/actions.ts.
+  login: {
+    read: true,
+    async handler(db, args) {
+      const email = reqStr(args.email, { min: 3, max: 160, label: "o e-mail" }).toLowerCase();
+      const password = String(args.password || "");
+      if (!password) throw err("Informe a sua senha.");
+      // 1) Donos da MS — mesmo e-mail + senha do acesso dos donos.
+      const owner = db.owners.find(
+        (r) => (r.email || "").trim() !== "" && (r.email || "").trim().toLowerCase() === email,
+      );
+      if (owner && owner.passwordHash) {
+        const valid = await verifyPassword(password, owner.passwordHash);
+        if (valid) {
+          return { ok: true, kind: "dono", clinic: null, owner: { id: owner.id, name: owner.name, sharePercent: owner.sharePercent } };
+        }
+      }
+      // 2) Clínicas — mesmas regras do loginClinic (bloqueio e primeira
+      // entrada definindo a senha das clínicas antigas).
+      const clinic = db.clinics.find(
+        (c) => (c.email || "").trim() !== "" && (c.email || "").trim().toLowerCase() === email,
+      );
+      if (clinic) {
+        if (clinic.status === "bloqueada") {
+          throw err("Esta clínica está bloqueada no momento. Fale com a equipe da MS para regularizar o acesso.");
+        }
+        if (clinic.passwordHash) {
+          const valid = await verifyPassword(password, clinic.passwordHash);
+          if (!valid) throw err("E-mail ou senha incorretos. Confira e tente de novo.");
+        } else {
+          if (password.length < 6) {
+            throw err("Esta é a sua primeira entrada: crie uma senha com pelo menos 6 caracteres.");
+          }
+          const hash = await hashPassword(password);
+          await withDb(async (wdb) => {
+            const row = wdb.clinics.find((c) => c.id === clinic.id);
+            if (row) row.passwordHash = hash;
+            return { ok: true };
+          });
+        }
+        return { ok: true, kind: "clinica", clinic: { id: clinic.id, name: clinic.name }, owner: null };
+      }
+      throw err("E-mail ou senha incorretos. Confira e tente de novo.");
+    },
+  },
+
   deleteClinic: {
     async handler(db, args) {
       const clinicId = reqId(args.clinicId, "clínica");
