@@ -118,7 +118,11 @@ async function loadDb() {
   if (!url) url = await blobListUrl();
   if (!url) return emptyDb();
   cachedDbUrl = url;
-  const res = await fetch(url, {
+  // Blobs privados são servidos com cache: sem ?cache=0 o download pode
+  // devolver a versão anterior do documento. Sempre ler sem cache.
+  const freshUrl = new URL(url);
+  freshUrl.searchParams.set("cache", "0");
+  const res = await fetch(freshUrl.toString(), {
     headers: { Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(8000),
   });
@@ -153,6 +157,7 @@ async function saveDb(db) {
       "Content-Type": "application/json",
       "x-add-random-suffix": "0",
       "x-allow-overwrite": "1",
+      "x-cache-control-max-age": "0",
       "x-vercel-blob-access": "private",
       "x-api-version": "7",
     },
