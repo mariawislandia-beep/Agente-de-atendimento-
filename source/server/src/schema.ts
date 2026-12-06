@@ -1,0 +1,166 @@
+// Drizzle schema for the MS SaaS.
+//
+// Multi-tenant by clinic: every operational row carries clinic_id.
+// Clinics are the tenants Maria (the SaaS owner) manages in the Super Admin;
+// each clinic's owner configures services, prices, plans, hours and agent
+// rules in the clinic panel, and the attendant agent answers only from
+// those stored rows.
+
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const clinics = sqliteTable("clinics", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  ownerName: text("owner_name").notNull().default(""),
+  email: text("email").notNull().default(""),
+  phone: text("phone").notNull().default(""),
+  specialty: text("specialty").notNull().default(""),
+  city: text("city").notNull().default(""),
+  websiteUrl: text("website_url").notNull().default(""),
+  // trial = em teste, ativa = assinante, bloqueada = acesso cortado
+  status: text("status", { enum: ["trial", "ativa", "bloqueada"] })
+    .notNull()
+    .default("trial"),
+  planName: text("plan_name").notNull().default("MS Mensal"),
+  monthlyPriceCents: integer("monthly_price_cents").notNull().default(7500),
+  lifetime: integer("lifetime").notNull().default(0),
+  // Stripe is connected later by decision of the owner; the integration
+  // points live here so nothing needs reshaping when it is linked.
+  stripeStatus: text("stripe_status").notNull().default("a_conectar"),
+  stripeCustomerId: text("stripe_customer_id"),
+  attendantName: text("attendant_name").notNull().default("Maria"),
+  // Free-text knowledge extracted from the clinic's official website.
+  knowledge: text("knowledge").notNull().default(""),
+  // Rules the owner defines; the agent must always follow them.
+  rules: text("rules").notNull().default(""),
+  // JSON: [{day, open, close, closed}] for the 7 weekdays.
+  hoursJson: text("hours_json").notNull().default("[]"),
+  // Conexão WhatsApp via Kapso — cada clínica usa a SUA conta exclusiva.
+  // O token é a chave de API que a clínica cria na Kapso e cola no painel.
+  kapsoApiToken: text("kapso_api_token").notNull().default(""),
+  whatsappStatus: text("whatsapp_status", {
+    enum: ["nao_conectado", "conectado"],
+  })
+    .notNull()
+    .default("nao_conectado"),
+  whatsappNumber: text("whatsapp_number").notNull().default(""),
+  whatsappConnectedAt: integer("whatsapp_connected_at", {
+    mode: "timestamp_ms",
+  }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Sócios donos da MS (o SaaS em si, não as clínicas). A receita das
+// mensalidades das clínicas é dividida automaticamente entre eles pela
+// porcentagem de cada um (share_percent).
+export const owners = sqliteTable("owners", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  sharePercent: integer("share_percent").notNull().default(50),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const services = sqliteTable("services", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clinicId: integer("clinic_id").notNull(),
+  name: text("name").notNull(),
+  priceCents: integer("price_cents").notNull().default(0),
+  durationMin: integer("duration_min").notNull().default(30),
+  description: text("description").notNull().default(""),
+  active: integer("active").notNull().default(1),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const clinicPlans = sqliteTable("clinic_plans", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clinicId: integer("clinic_id").notNull(),
+  name: text("name").notNull(),
+  priceCents: integer("price_cents").notNull().default(0),
+  description: text("description").notNull().default(""),
+  active: integer("active").notNull().default(1),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const patients = sqliteTable("patients", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clinicId: integer("clinic_id").notNull(),
+  name: text("name").notNull(),
+  phone: text("phone").notNull().default(""),
+  status: text("status", { enum: ["ativo", "inativo"] })
+    .notNull()
+    .default("ativo"),
+  // YYYY-MM-DD of the last visit, as typed by the clinic.
+  lastVisit: text("last_visit").notNull().default(""),
+  planId: integer("plan_id"),
+  notes: text("notes").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const appointments = sqliteTable("appointments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clinicId: integer("clinic_id").notNull(),
+  patientId: integer("patient_id").notNull(),
+  serviceId: integer("service_id"),
+  startsAt: integer("starts_at", { mode: "timestamp_ms" }).notNull(),
+  status: text("status", {
+    enum: ["agendado", "confirmado", "concluido", "cancelado", "faltou"],
+  })
+    .notNull()
+    .default("agendado"),
+  notes: text("notes").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const revenueEntries = sqliteTable("revenue_entries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clinicId: integer("clinic_id").notNull(),
+  description: text("description").notNull(),
+  amountCents: integer("amount_cents").notNull().default(0),
+  // YYYY-MM-DD the payment was received.
+  paidOn: text("paid_on").notNull().default(""),
+  category: text("category").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const outreach = sqliteTable("outreach", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clinicId: integer("clinic_id").notNull(),
+  patientId: integer("patient_id").notNull(),
+  message: text("message").notNull(),
+  status: text("status", {
+    enum: ["pendente", "enviado", "respondido", "agendado"],
+  })
+    .notNull()
+    .default("pendente"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const reminders = sqliteTable("reminders", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clinicId: integer("clinic_id").notNull(),
+  appointmentId: integer("appointment_id").notNull(),
+  kind: text("kind", { enum: ["24h", "1h"] }).notNull(),
+  dueAt: integer("due_at", { mode: "timestamp_ms" }).notNull(),
+  status: text("status", { enum: ["pendente", "enviado"] })
+    .notNull()
+    .default("pendente"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

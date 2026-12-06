@@ -1,0 +1,1572 @@
+// Actions for MS — SaaS de atendimento automático para clínicas.
+//
+// Three surfaces share this backend:
+//  - Página de vendas: createClinic (cadastro da clínica, status trial)
+//  - Super admin (Maria, dona do SaaS): listClinics, setClinicStatus,
+//    setClinicBilling — gerencia todas as clínicas
+//  - Painel da clínica: dashboard, serviços, planos, pacientes,
+//    agendamentos, faturamento, reativação, lembretes, configurações,
+//    conexão WhatsApp via Kapso (connectWhatsApp / disconnectWhatsApp)
+//    e o teste do agente (testAgent), que responde SOMENTE com os dados
+//    gravados da clínica — regras, horários, serviços, preços e planos.
+//
+// Isolamento multi-loja: cada clínica é uma loja separada. O token Kapso,
+// o número de WhatsApp, os pacientes, a agenda, os serviços, os planos,
+// o faturamento, a reativação e os lembretes ficam gravados e são lidos
+// SEMPRE filtrados pelo clinic_id daquela loja. Depois de conectada, a MS
+// gerencia o painel inteiro e o WhatsApp automático somente daquela
+// clínica, com os dados dela — nunca com dados de outra.
+//
+// Stripe: a integração foi adiada por decisão da Maria ("montar o backend
+// e conectar o Stripe depois"). As clínicas guardam stripe_status e
+// stripe_customer_id; nenhuma cobrança é simulada como real.
+
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, asc, desc, eq } from "drizzle-orm";
+import * as schema from "./schema";
+
+const okResponse = z.object({ ok: z.literal(true) });
+type OkResponse = z.infer<typeof okResponse>;
+
+const clinicShape = z.object({
+  id: z.number(),
+  name: z.string(),
+  ownerName: z.string(),
+  email: z.string(),
+  phone: z.string(),
+  specialty: z.string(),
+  city: z.string(),
+  websiteUrl: z.string(),
+  status: z.enum(["trial", "ativa", "bloqueada"]),
+  planName: z.string(),
+  monthlyPriceCents: z.number(),
+  lifetime: z.boolean(),
+  stripeStatus: z.string(),
+  stripeCustomerId: z.string().nullable(),
+  attendantName: z.string(),
+  knowledge: z.string(),
+  rules: z.string(),
+  hoursJson: z.string(),
+  whatsappConnected: z.boolean(),
+  whatsappNumber: z.string(),
+  kapsoTokenPreview: z.string(),
+  whatsappConnectedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+type ClinicRow = typeof schema.clinics.$inferSelect;
+
+function toClinic(row: ClinicRow): z.infer<typeof clinicShape> {
+  return {
+    id: row.id,
+    name: row.name,
+    ownerName: row.ownerName,
+    email: row.email,
+    phone: row.phone,
+    specialty: row.specialty,
+    city: row.city,
+    websiteUrl: row.websiteUrl,
+    status: row.status,
+    planName: row.planName,
+    monthlyPriceCents: row.monthlyPriceCents,
+    lifetime: row.lifetime === 1,
+    stripeStatus: row.stripeStatus,
+    stripeCustomerId: row.stripeCustomerId,
+    attendantName: row.attendantName,
+    knowledge: row.knowledge,
+    rules: row.rules,
+    hoursJson: row.hoursJson,
+    whatsappConnected:
+      row.whatsappStatus === "conectado" && row.kapsoApiToken.trim().length > 0,
+    whatsappNumber: row.whatsappNumber,
+    kapsoTokenPreview: row.kapsoApiToken.trim()
+      ? `••••••••${row.kapsoApiToken.trim().slice(-4)}`
+      : "",
+    whatsappConnectedAt: row.whatsappConnectedAt
+      ? row.whatsappConnectedAt.toISOString()
+      : null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+async function loadClinic(ctx: Ctx, clinicId: number) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.clinics)
+    .where(eq(schema.clinics.id, clinicId))
+    .limit(1);
+  const clinic = rows[0];
+  if (!clinic) throw new Error("Clínica não encontrada.");
+  return clinic;
+}
+
+// --- Isolamento por clínica/loja -------------------------------------
+// Toda linha operacional pertence a UMA clínica. Nenhuma ação pode ler,
+// usar ou alterar paciente, serviço, plano, consulta, contato ou lembrete
+// de outra clínica — mesmo que receba o id de outra loja.
+async function loadPatientInClinic(ctx: Ctx, clinicId: number, patientId: number) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.patients)
+    .where(
+      and(
+        eq(schema.patients.id, patientId),
+        eq(schema.patients.clinicId, clinicId),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("Paciente não encontrado nesta clínica.");
+  return row;
+}
+
+async function loadServiceInClinic(ctx: Ctx, clinicId: number, serviceId: number) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.services)
+    .where(
+      and(
+        eq(schema.services.id, serviceId),
+        eq(schema.services.clinicId, clinicId),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("Serviço não encontrado nesta clínica.");
+  return row;
+}
+
+async function loadPlanInClinic(ctx: Ctx, clinicId: number, planId: number) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.clinicPlans)
+    .where(
+      and(
+        eq(schema.clinicPlans.id, planId),
+        eq(schema.clinicPlans.clinicId, clinicId),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("Plano não encontrado nesta clínica.");
+  return row;
+}
+
+async function loadAppointmentInClinic(
+  ctx: Ctx,
+  clinicId: number,
+  appointmentId: number,
+) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.appointments)
+    .where(
+      and(
+        eq(schema.appointments.id, appointmentId),
+        eq(schema.appointments.clinicId, clinicId),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("Consulta não encontrada nesta clínica.");
+  return row;
+}
+
+async function loadOutreachInClinic(ctx: Ctx, clinicId: number, outreachId: number) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.outreach)
+    .where(
+      and(
+        eq(schema.outreach.id, outreachId),
+        eq(schema.outreach.clinicId, clinicId),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("Contato não encontrado nesta clínica.");
+  return row;
+}
+
+// Gera os lembretes de 24h e de 1h que já venceram para consultas futuras
+// ainda não concluídas/canceladas. Idempotente: não duplica lembrete.
+async function ensureReminders(ctx: Ctx, clinicId: number) {
+  const db = ctx.db<typeof schema>();
+  const now = Date.now();
+  const upcoming = await db
+    .select()
+    .from(schema.appointments)
+    .where(eq(schema.appointments.clinicId, clinicId));
+  const existing = await db
+    .select()
+    .from(schema.reminders)
+    .where(eq(schema.reminders.clinicId, clinicId));
+  const have = new Set(existing.map((r) => `${r.appointmentId}:${r.kind}`));
+  for (const appt of upcoming) {
+    if (appt.status === "concluido" || appt.status === "cancelado") continue;
+    const start = appt.startsAt.getTime();
+    if (start <= now) continue;
+    const kinds: Array<{ kind: "24h" | "1h"; due: number }> = [
+      { kind: "24h", due: start - 24 * 60 * 60 * 1000 },
+      { kind: "1h", due: start - 60 * 60 * 1000 },
+    ];
+    for (const k of kinds) {
+      if (k.due <= now && !have.has(`${appt.id}:${k.kind}`)) {
+        await db.insert(schema.reminders).values({
+          clinicId,
+          appointmentId: appt.id,
+          kind: k.kind,
+          dueAt: new Date(k.due),
+        });
+      }
+    }
+  }
+}
+
+function formatHours(hoursJson: string): string {
+  try {
+    const parsed = JSON.parse(hoursJson) as Array<{
+      day?: string;
+      open?: string;
+      close?: string;
+      closed?: boolean;
+    }>;
+    if (!Array.isArray(parsed) || parsed.length === 0) return "Não informado.";
+    return parsed
+      .map((h) =>
+        h.closed
+          ? `${h.day ?? ""}: fechado`
+          : `${h.day ?? ""}: ${h.open ?? ""} às ${h.close ?? ""}`,
+      )
+      .join("; ");
+  } catch {
+    return "Não informado.";
+  }
+}
+
+function brl(cents: number): string {
+  return (cents / 100).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  });
+}
+
+export const Actions = {
+  // ---------------------------------------------------------- clínicas
+  listClinics: defineAction({
+    description: "Lista todas as clínicas do SaaS com contadores para o super admin.",
+    request: z.object({}),
+    response: z.object({
+      clinics: z.array(
+        clinicShape.extend({
+          patientsActive: z.number(),
+          patientsTotal: z.number(),
+          revenueCents: z.number(),
+          upcomingAppointments: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.clinics)
+        .orderBy(desc(schema.clinics.createdAt));
+      const clinics = [];
+      for (const row of rows) {
+        const pats = await db
+          .select()
+          .from(schema.patients)
+          .where(eq(schema.patients.clinicId, row.id));
+        const rev = await db
+          .select()
+          .from(schema.revenueEntries)
+          .where(eq(schema.revenueEntries.clinicId, row.id));
+        const appts = await db
+          .select()
+          .from(schema.appointments)
+          .where(eq(schema.appointments.clinicId, row.id));
+        clinics.push({
+          ...toClinic(row),
+          patientsActive: pats.filter((p) => p.status === "ativo").length,
+          patientsTotal: pats.length,
+          revenueCents: rev.reduce((s, r) => s + r.amountCents, 0),
+          upcomingAppointments: appts.filter(
+            (a) =>
+              a.startsAt.getTime() >= Date.now() &&
+              a.status !== "cancelado" &&
+              a.status !== "concluido",
+          ).length,
+        });
+      }
+      return { clinics };
+    },
+  }),
+
+  createClinic: defineAction({
+    description: "Cadastra uma nova clínica (página de vendas ou super admin), começando em teste.",
+    request: z.object({
+      name: z.string().trim().min(1).max(120),
+      ownerName: z.string().trim().max(120).default(""),
+      email: z.string().trim().max(160).default(""),
+      phone: z.string().trim().max(40).default(""),
+      specialty: z.string().trim().max(80).default(""),
+      city: z.string().trim().max(80).default(""),
+      websiteUrl: z.string().trim().max(400).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const result = await db
+        .insert(schema.clinics)
+        .values({
+          name: args.name,
+          ownerName: args.ownerName,
+          email: args.email,
+          phone: args.phone,
+          specialty: args.specialty,
+          city: args.city,
+          websiteUrl: args.websiteUrl,
+        })
+        .returning({ id: schema.clinics.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível cadastrar a clínica.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  updateClinic: defineAction({
+    description: "Atualiza os dados e as configurações de uma clínica (painel administrativo).",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      name: z.string().trim().min(1).max(120),
+      ownerName: z.string().trim().max(120).default(""),
+      email: z.string().trim().max(160).default(""),
+      phone: z.string().trim().max(40).default(""),
+      specialty: z.string().trim().max(80).default(""),
+      city: z.string().trim().max(80).default(""),
+      websiteUrl: z.string().trim().max(400).default(""),
+      attendantName: z.string().trim().min(1).max(60).default("Maria"),
+      knowledge: z.string().max(8000).default(""),
+      rules: z.string().max(8000).default(""),
+      hoursJson: z.string().max(4000).default("[]"),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      await db
+        .update(schema.clinics)
+        .set({
+          name: args.name,
+          ownerName: args.ownerName,
+          email: args.email,
+          phone: args.phone,
+          specialty: args.specialty,
+          city: args.city,
+          websiteUrl: args.websiteUrl,
+          attendantName: args.attendantName,
+          knowledge: args.knowledge,
+          rules: args.rules,
+          hoursJson: args.hoursJson,
+        })
+        .where(eq(schema.clinics.id, args.clinicId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  connectWhatsApp: defineAction({
+    description:
+      "Valida o token e o número da clínica na API da Kapso e só então conecta o WhatsApp dela.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      kapsoToken: z
+        .string()
+        .trim()
+        .min(8, "Cole o token completo da Kapso (chave de API).")
+        .max(600),
+      whatsappNumber: z.string().trim().max(40).default(""),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      // Conta exclusiva: o mesmo token ou o mesmo número não pode estar
+      // conectado em outra clínica/loja ao mesmo tempo.
+      const others = await db
+        .select()
+        .from(schema.clinics)
+        .where(eq(schema.clinics.whatsappStatus, "conectado"));
+      const tokenClash = others.find(
+        (c) => c.id !== args.clinicId && c.kapsoApiToken.trim() === args.kapsoToken,
+      );
+      if (tokenClash) {
+        throw new Error(
+          "Este token já está conectado em outra clínica. Cada clínica precisa da sua conta exclusiva na Kapso, com o seu próprio token.",
+        );
+      }
+      if (args.whatsappNumber.trim()) {
+        const numberClash = others.find(
+          (c) =>
+            c.id !== args.clinicId &&
+            c.whatsappNumber.trim() !== "" &&
+            c.whatsappNumber.trim() === args.whatsappNumber.trim(),
+        );
+        if (numberClash) {
+          throw new Error(
+            "Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.",
+          );
+        }
+      }
+
+      // Validação REAL na Kapso antes de marcar como conectado: a clínica
+      // só aparece como "conectado" depois que a API da Kapso confirma o
+      // token (chave de API do projeto) e o número conectado naquela conta.
+      // GET /platform/v1/whatsapp/phone_numbers com o header X-API-Key —
+      // token inválido responde 401; token válido lista os números do
+      // projeto, cada um com display_phone_number_normalized (só dígitos,
+      // com código do país).
+      const digitsOnly = (v: string) => v.replace(/\D/g, "");
+      let kapsoRes: Response;
+      try {
+        kapsoRes = await fetch(
+          "https://api.kapso.ai/platform/v1/whatsapp/phone_numbers",
+          {
+            method: "GET",
+            headers: {
+              "X-API-Key": args.kapsoToken,
+              Accept: "application/json",
+            },
+            signal: AbortSignal.timeout(15000),
+          },
+        );
+      } catch {
+        throw new Error(
+          "Não foi possível falar com a Kapso agora para validar o token. O WhatsApp continua não conectado — confira sua conexão e tente de novo em instantes.",
+        );
+      }
+      if (kapsoRes.status === 401 || kapsoRes.status === 403) {
+        throw new Error(
+          "Token inválido: a Kapso não reconheceu esta chave de API. O WhatsApp continua não conectado. Confira se você copiou o token inteiro da chave criada em Integrations → API keys, na conta exclusiva desta clínica, e tente de novo.",
+        );
+      }
+      if (!kapsoRes.ok) {
+        throw new Error(
+          `A Kapso não confirmou a conexão agora (resposta ${kapsoRes.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
+        );
+      }
+      let kapsoBody: unknown;
+      try {
+        kapsoBody = await kapsoRes.json();
+      } catch {
+        throw new Error(
+          "A Kapso respondeu de um jeito inesperado e não confirmou a conexão. O WhatsApp continua não conectado — tente de novo em instantes.",
+        );
+      }
+      const kapsoNumbers: Array<{
+        display: string;
+        normalized: string;
+      }> = [];
+      const rawList =
+        kapsoBody && typeof kapsoBody === "object"
+          ? (kapsoBody as { data?: unknown }).data
+          : undefined;
+      if (Array.isArray(rawList)) {
+        for (const item of rawList) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const normalized =
+            typeof rec.display_phone_number_normalized === "string"
+              ? digitsOnly(rec.display_phone_number_normalized)
+              : "";
+          const display =
+            typeof rec.display_phone_number === "string"
+              ? rec.display_phone_number
+              : "";
+          if (normalized || display) {
+            kapsoNumbers.push({ display, normalized: normalized || digitsOnly(display) });
+          }
+        }
+      }
+      if (kapsoNumbers.length === 0) {
+        throw new Error(
+          "O token foi aceito pela Kapso, mas ainda não há nenhum número de WhatsApp conectado nesta conta. Conecte primeiro o número desta clínica lá na Kapso (Connected numbers → Connect new number) e depois cole o token aqui de novo. O WhatsApp continua não conectado.",
+        );
+      }
+      // Confere o número: se a clínica informou o número, ele precisa ser
+      // um dos números que a Kapso listou para ESTE token. Se não informou,
+      // a MS adota o número confirmado pela Kapso (com mais de um número
+      // na conta, pede para informar qual é o desta clínica).
+      const typedDigits = digitsOnly(args.whatsappNumber);
+      let confirmedNumber = "";
+      if (typedDigits) {
+        const match = kapsoNumbers.find(
+          (n) =>
+            n.normalized === typedDigits ||
+            (typedDigits.length >= 8 && n.normalized.endsWith(typedDigits)) ||
+            (n.normalized.length >= 8 && typedDigits.endsWith(n.normalized)),
+        );
+        if (!match) {
+          throw new Error(
+            `Este número não aparece conectado na conta da Kapso deste token. A Kapso confirmou outro número nesta conta: ${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}. Confira o número conectado lá na Kapso e tente de novo — o WhatsApp continua não conectado.`,
+          );
+        }
+        confirmedNumber = match.display || args.whatsappNumber.trim();
+      } else if (kapsoNumbers.length === 1) {
+        const only = kapsoNumbers[0];
+        confirmedNumber = only ? only.display || only.normalized : "";
+      } else {
+        throw new Error(
+          `Esta conta da Kapso tem mais de um número conectado (${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}). Informe no campo o número que é desta clínica, para a MS conectar o número certo.`,
+        );
+      }
+      // O número confirmado pela Kapso também não pode ser o de outra clínica.
+      const confirmedDigits = digitsOnly(confirmedNumber);
+      if (confirmedDigits) {
+        const crossClash = others.find(
+          (c) =>
+            c.id !== args.clinicId &&
+            digitsOnly(c.whatsappNumber) !== "" &&
+            digitsOnly(c.whatsappNumber) === confirmedDigits,
+        );
+        if (crossClash) {
+          throw new Error(
+            "Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.",
+          );
+        }
+      }
+
+      // A Kapso confirmou o token e o número — só agora grava como conectado.
+      await db
+        .update(schema.clinics)
+        .set({
+          kapsoApiToken: args.kapsoToken,
+          whatsappStatus: "conectado",
+          whatsappNumber: confirmedNumber,
+          whatsappConnectedAt: new Date(),
+        })
+        .where(eq(schema.clinics.id, args.clinicId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  disconnectWhatsApp: defineAction({
+    description: "Desconecta o WhatsApp da clínica e apaga o token da Kapso guardado.",
+    request: z.object({ clinicId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      await db
+        .update(schema.clinics)
+        .set({
+          kapsoApiToken: "",
+          whatsappStatus: "nao_conectado",
+          whatsappNumber: "",
+          whatsappConnectedAt: null,
+        })
+        .where(eq(schema.clinics.id, args.clinicId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setClinicStatus: defineAction({
+    description: "Muda o status de uma clínica no super admin (teste, ativa ou bloqueada).",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      status: z.enum(["trial", "ativa", "bloqueada"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      await db
+        .update(schema.clinics)
+        .set({ status: args.status })
+        .where(eq(schema.clinics.id, args.clinicId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setClinicBilling: defineAction({
+    description: "Define plano, mensalidade e conta vitalícia de uma clínica no super admin.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      planName: z.string().trim().min(1).max(80),
+      monthlyPriceCents: z.number().int().min(0).max(100000000),
+      lifetime: z.boolean(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      await db
+        .update(schema.clinics)
+        .set({
+          planName: args.planName,
+          monthlyPriceCents: args.monthlyPriceCents,
+          lifetime: args.lifetime ? 1 : 0,
+        })
+        .where(eq(schema.clinics.id, args.clinicId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getOwners: defineAction({
+    description:
+      "Lista os sócios donos da MS e a divisão automática da receita das mensalidades (50% para cada um).",
+    request: z.object({}),
+    response: z.object({
+      owners: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          sharePercent: z.number(),
+          monthlyShareCents: z.number(),
+        }),
+      ),
+      monthlyRevenueCents: z.number(),
+      payingClinics: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      let rows = await db
+        .select()
+        .from(schema.owners)
+        .orderBy(asc(schema.owners.id));
+      if (rows.length === 0) {
+        // Contas dos dois donos da MS, criadas a pedido da Maria:
+        // Maria e Samuel, 50% da receita para cada um.
+        await db.insert(schema.owners).values([
+          { name: "Maria", sharePercent: 50 },
+          { name: "Samuel", sharePercent: 50 },
+        ]);
+        rows = await db
+          .select()
+          .from(schema.owners)
+          .orderBy(asc(schema.owners.id));
+      }
+      const clinicRows = await db.select().from(schema.clinics);
+      const paying = clinicRows.filter(
+        (c) => c.status === "ativa" && c.lifetime !== 1,
+      );
+      const mrr = paying.reduce((s, c) => s + c.monthlyPriceCents, 0);
+      // Divisão automática de cada mensalidade recebida: cada sócio recebe
+      // a sua porcentagem; o último absorve os centavos de arredondamento
+      // para as partes somarem exatamente o total recebido.
+      let assigned = 0;
+      const owners = rows.map((o, i) => {
+        const share =
+          i === rows.length - 1
+            ? mrr - assigned
+            : Math.round((mrr * o.sharePercent) / 100);
+        assigned += share;
+        return {
+          id: o.id,
+          name: o.name,
+          sharePercent: o.sharePercent,
+          monthlyShareCents: share,
+        };
+      });
+      return {
+        owners,
+        monthlyRevenueCents: mrr,
+        payingClinics: paying.length,
+      };
+    },
+  }),
+
+  deleteClinic: defineAction({
+    description: "Remove uma clínica e todos os dados dela do SaaS.",
+    request: z.object({ clinicId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      const w = eq(schema.services.clinicId, args.clinicId);
+      await db.delete(schema.services).where(w);
+      await db.delete(schema.clinicPlans).where(eq(schema.clinicPlans.clinicId, args.clinicId));
+      await db.delete(schema.patients).where(eq(schema.patients.clinicId, args.clinicId));
+      await db.delete(schema.appointments).where(eq(schema.appointments.clinicId, args.clinicId));
+      await db.delete(schema.revenueEntries).where(eq(schema.revenueEntries.clinicId, args.clinicId));
+      await db.delete(schema.outreach).where(eq(schema.outreach.clinicId, args.clinicId));
+      await db.delete(schema.reminders).where(eq(schema.reminders.clinicId, args.clinicId));
+      await db.delete(schema.clinics).where(eq(schema.clinics.id, args.clinicId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ------------------------------------------------- painel da clínica
+  getClinicPanel: defineAction({
+    description: "Carrega tudo do painel de uma clínica: serviços, planos, pacientes, agenda, faturamento, reativação e lembretes.",
+    request: z.object({ clinicId: z.number().int().positive() }),
+    response: z.object({
+      clinic: clinicShape,
+      services: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          priceCents: z.number(),
+          durationMin: z.number(),
+          description: z.string(),
+          active: z.boolean(),
+        }),
+      ),
+      plans: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          priceCents: z.number(),
+          description: z.string(),
+          active: z.boolean(),
+          patientsCount: z.number(),
+        }),
+      ),
+      patients: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          phone: z.string(),
+          status: z.enum(["ativo", "inativo"]),
+          lastVisit: z.string(),
+          planId: z.number().nullable(),
+          notes: z.string(),
+        }),
+      ),
+      appointments: z.array(
+        z.object({
+          id: z.number(),
+          patientId: z.number(),
+          patientName: z.string(),
+          serviceId: z.number().nullable(),
+          serviceName: z.string(),
+          startsAt: z.string(),
+          status: z.enum(["agendado", "confirmado", "concluido", "cancelado", "faltou"]),
+          notes: z.string(),
+        }),
+      ),
+      revenue: z.array(
+        z.object({
+          id: z.number(),
+          description: z.string(),
+          amountCents: z.number(),
+          paidOn: z.string(),
+          category: z.string(),
+        }),
+      ),
+      outreach: z.array(
+        z.object({
+          id: z.number(),
+          patientId: z.number(),
+          patientName: z.string(),
+          message: z.string(),
+          status: z.enum(["pendente", "enviado", "respondido", "agendado"]),
+          createdAt: z.string(),
+        }),
+      ),
+      reminders: z.array(
+        z.object({
+          id: z.number(),
+          appointmentId: z.number(),
+          patientName: z.string(),
+          serviceName: z.string(),
+          startsAt: z.string(),
+          kind: z.enum(["24h", "1h"]),
+          status: z.enum(["pendente", "enviado"]),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const clinic = await loadClinic(ctx, args.clinicId);
+      await ensureReminders(ctx, args.clinicId);
+
+      const services = await db
+        .select()
+        .from(schema.services)
+        .where(eq(schema.services.clinicId, args.clinicId))
+        .orderBy(asc(schema.services.name));
+      const plans = await db
+        .select()
+        .from(schema.clinicPlans)
+        .where(eq(schema.clinicPlans.clinicId, args.clinicId))
+        .orderBy(asc(schema.clinicPlans.name));
+      const patients = await db
+        .select()
+        .from(schema.patients)
+        .where(eq(schema.patients.clinicId, args.clinicId))
+        .orderBy(asc(schema.patients.name));
+      const appointments = await db
+        .select()
+        .from(schema.appointments)
+        .where(eq(schema.appointments.clinicId, args.clinicId))
+        .orderBy(asc(schema.appointments.startsAt));
+      const revenue = await db
+        .select()
+        .from(schema.revenueEntries)
+        .where(eq(schema.revenueEntries.clinicId, args.clinicId))
+        .orderBy(desc(schema.revenueEntries.id));
+      const outreachRows = await db
+        .select()
+        .from(schema.outreach)
+        .where(eq(schema.outreach.clinicId, args.clinicId))
+        .orderBy(desc(schema.outreach.id));
+      const reminderRows = await db
+        .select()
+        .from(schema.reminders)
+        .where(eq(schema.reminders.clinicId, args.clinicId))
+        .orderBy(desc(schema.reminders.dueAt));
+
+      const patientName = new Map(patients.map((p) => [p.id, p.name]));
+      const serviceName = new Map(services.map((s) => [s.id, s.name]));
+      const apptById = new Map(appointments.map((a) => [a.id, a]));
+
+      return {
+        clinic: toClinic(clinic),
+        services: services.map((s) => ({
+          id: s.id,
+          name: s.name,
+          priceCents: s.priceCents,
+          durationMin: s.durationMin,
+          description: s.description,
+          active: s.active === 1,
+        })),
+        plans: plans.map((p) => ({
+          id: p.id,
+          name: p.name,
+          priceCents: p.priceCents,
+          description: p.description,
+          active: p.active === 1,
+          patientsCount: patients.filter((pt) => pt.planId === p.id).length,
+        })),
+        patients: patients.map((p) => ({
+          id: p.id,
+          name: p.name,
+          phone: p.phone,
+          status: p.status,
+          lastVisit: p.lastVisit,
+          planId: p.planId,
+          notes: p.notes,
+        })),
+        appointments: appointments.map((a) => ({
+          id: a.id,
+          patientId: a.patientId,
+          patientName: patientName.get(a.patientId) ?? "Paciente removido",
+          serviceId: a.serviceId,
+          serviceName:
+            a.serviceId != null ? (serviceName.get(a.serviceId) ?? "") : "",
+          startsAt: a.startsAt.toISOString(),
+          status: a.status,
+          notes: a.notes,
+        })),
+        revenue: revenue.map((r) => ({
+          id: r.id,
+          description: r.description,
+          amountCents: r.amountCents,
+          paidOn: r.paidOn,
+          category: r.category,
+        })),
+        outreach: outreachRows.map((o) => ({
+          id: o.id,
+          patientId: o.patientId,
+          patientName: patientName.get(o.patientId) ?? "Paciente removido",
+          message: o.message,
+          status: o.status,
+          createdAt: o.createdAt.toISOString(),
+        })),
+        reminders: reminderRows.map((r) => {
+          const appt = apptById.get(r.appointmentId);
+          return {
+            id: r.id,
+            appointmentId: r.appointmentId,
+            patientName: appt
+              ? (patientName.get(appt.patientId) ?? "Paciente removido")
+              : "Paciente removido",
+            serviceName:
+              appt?.serviceId != null
+                ? (serviceName.get(appt.serviceId) ?? "")
+                : "",
+            startsAt: appt ? appt.startsAt.toISOString() : "",
+            kind: r.kind,
+            status: r.status,
+          };
+        }),
+      };
+    },
+  }),
+
+  // ---------------------------------------------------------- serviços
+  saveService: defineAction({
+    description: "Cria ou edita um serviço da clínica com preço e duração.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(120),
+      priceCents: z.number().int().min(0).max(100000000),
+      durationMin: z.number().int().min(5).max(1440).default(30),
+      description: z.string().trim().max(500).default(""),
+      active: z.boolean().default(true),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      if (args.id) {
+        await loadServiceInClinic(ctx, args.clinicId, args.id);
+        await db
+          .update(schema.services)
+          .set({
+            name: args.name,
+            priceCents: args.priceCents,
+            durationMin: args.durationMin,
+            description: args.description,
+            active: args.active ? 1 : 0,
+          })
+          .where(
+            and(
+              eq(schema.services.id, args.id),
+              eq(schema.services.clinicId, args.clinicId),
+            ),
+          );
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      const result = await db
+        .insert(schema.services)
+        .values({
+          clinicId: args.clinicId,
+          name: args.name,
+          priceCents: args.priceCents,
+          durationMin: args.durationMin,
+          description: args.description,
+          active: args.active ? 1 : 0,
+        })
+        .returning({ id: schema.services.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível salvar o serviço.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  deleteService: defineAction({
+    description: "Remove um serviço da clínica.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.services)
+        .where(
+          and(
+            eq(schema.services.id, args.id),
+            eq(schema.services.clinicId, args.clinicId),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ------------------------------------------------------------ planos
+  savePlan: defineAction({
+    description: "Cria ou edita um plano oferecido pela clínica.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(120),
+      priceCents: z.number().int().min(0).max(100000000),
+      description: z.string().trim().max(500).default(""),
+      active: z.boolean().default(true),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      if (args.id) {
+        await loadPlanInClinic(ctx, args.clinicId, args.id);
+        await db
+          .update(schema.clinicPlans)
+          .set({
+            name: args.name,
+            priceCents: args.priceCents,
+            description: args.description,
+            active: args.active ? 1 : 0,
+          })
+          .where(
+            and(
+              eq(schema.clinicPlans.id, args.id),
+              eq(schema.clinicPlans.clinicId, args.clinicId),
+            ),
+          );
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      const result = await db
+        .insert(schema.clinicPlans)
+        .values({
+          clinicId: args.clinicId,
+          name: args.name,
+          priceCents: args.priceCents,
+          description: args.description,
+          active: args.active ? 1 : 0,
+        })
+        .returning({ id: schema.clinicPlans.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível salvar o plano.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  deletePlan: defineAction({
+    description: "Remove um plano da clínica e desvincula os pacientes dele.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadPlanInClinic(ctx, args.clinicId, args.id);
+      await db
+        .update(schema.patients)
+        .set({ planId: null })
+        .where(
+          and(
+            eq(schema.patients.planId, args.id),
+            eq(schema.patients.clinicId, args.clinicId),
+          ),
+        );
+      await db
+        .delete(schema.clinicPlans)
+        .where(
+          and(
+            eq(schema.clinicPlans.id, args.id),
+            eq(schema.clinicPlans.clinicId, args.clinicId),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------------------------------------------------------- pacientes
+  savePatient: defineAction({
+    description: "Cadastra ou edita um paciente (cliente) da clínica.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(120),
+      phone: z.string().trim().max(40).default(""),
+      status: z.enum(["ativo", "inativo"]).default("ativo"),
+      lastVisit: z.string().trim().max(10).default(""),
+      planId: z.number().int().positive().nullable().default(null),
+      notes: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      // O plano vinculado precisa ser desta clínica — nunca de outra.
+      if (args.planId != null) {
+        await loadPlanInClinic(ctx, args.clinicId, args.planId);
+      }
+      const values = {
+        name: args.name,
+        phone: args.phone,
+        status: args.status,
+        lastVisit: args.lastVisit,
+        planId: args.planId,
+        notes: args.notes,
+      };
+      if (args.id) {
+        await loadPatientInClinic(ctx, args.clinicId, args.id);
+        await db
+          .update(schema.patients)
+          .set(values)
+          .where(
+            and(
+              eq(schema.patients.id, args.id),
+              eq(schema.patients.clinicId, args.clinicId),
+            ),
+          );
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      const result = await db
+        .insert(schema.patients)
+        .values({ clinicId: args.clinicId, ...values })
+        .returning({ id: schema.patients.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível salvar o paciente.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  deletePatient: defineAction({
+    description: "Remove um paciente da clínica.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.patients)
+        .where(
+          and(
+            eq(schema.patients.id, args.id),
+            eq(schema.patients.clinicId, args.clinicId),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ------------------------------------------------------ agendamentos
+  saveAppointment: defineAction({
+    description: "Agenda ou edita uma consulta de um paciente.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive().optional(),
+      patientId: z.number().int().positive(),
+      serviceId: z.number().int().positive().nullable().default(null),
+      startsAt: z.string().min(1).max(40),
+      status: z
+        .enum(["agendado", "confirmado", "concluido", "cancelado", "faltou"])
+        .default("agendado"),
+      notes: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      // Paciente e serviço da consulta precisam ser desta clínica.
+      await loadPatientInClinic(ctx, args.clinicId, args.patientId);
+      if (args.serviceId != null) {
+        await loadServiceInClinic(ctx, args.clinicId, args.serviceId);
+      }
+      const when = new Date(args.startsAt);
+      if (Number.isNaN(when.getTime())) {
+        throw new Error("Data e hora da consulta inválidas.");
+      }
+      const values = {
+        patientId: args.patientId,
+        serviceId: args.serviceId,
+        startsAt: when,
+        status: args.status,
+        notes: args.notes,
+      };
+      if (args.id) {
+        await loadAppointmentInClinic(ctx, args.clinicId, args.id);
+        await db
+          .update(schema.appointments)
+          .set(values)
+          .where(
+            and(
+              eq(schema.appointments.id, args.id),
+              eq(schema.appointments.clinicId, args.clinicId),
+            ),
+          );
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      const result = await db
+        .insert(schema.appointments)
+        .values({ clinicId: args.clinicId, ...values })
+        .returning({ id: schema.appointments.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível salvar a consulta.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  setAppointmentStatus: defineAction({
+    description: "Muda o status de uma consulta (confirmada, concluída, cancelada, faltou).",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+      status: z.enum(["agendado", "confirmado", "concluido", "cancelado", "faltou"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      const appt = await loadAppointmentInClinic(ctx, args.clinicId, args.id);
+      await db
+        .update(schema.appointments)
+        .set({ status: args.status })
+        .where(
+          and(
+            eq(schema.appointments.id, args.id),
+            eq(schema.appointments.clinicId, args.clinicId),
+          ),
+        );
+      // Consulta concluída marca o paciente (desta clínica) como ativo.
+      if (args.status === "concluido") {
+        const day = appt.startsAt.toISOString().slice(0, 10);
+        await db
+          .update(schema.patients)
+          .set({ status: "ativo", lastVisit: day })
+          .where(
+            and(
+              eq(schema.patients.id, appt.patientId),
+              eq(schema.patients.clinicId, args.clinicId),
+            ),
+          );
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteAppointment: defineAction({
+    description: "Remove uma consulta da agenda.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadAppointmentInClinic(ctx, args.clinicId, args.id);
+      await db
+        .delete(schema.reminders)
+        .where(
+          and(
+            eq(schema.reminders.appointmentId, args.id),
+            eq(schema.reminders.clinicId, args.clinicId),
+          ),
+        );
+      await db
+        .delete(schema.appointments)
+        .where(
+          and(
+            eq(schema.appointments.id, args.id),
+            eq(schema.appointments.clinicId, args.clinicId),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ------------------------------------------------------- faturamento
+  addRevenue: defineAction({
+    description: "Lança um recebimento no faturamento da clínica.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      description: z.string().trim().min(1).max(200),
+      amountCents: z.number().int().min(1).max(100000000),
+      paidOn: z.string().trim().min(10).max(10),
+      category: z.string().trim().max(60).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      const result = await db
+        .insert(schema.revenueEntries)
+        .values({
+          clinicId: args.clinicId,
+          description: args.description,
+          amountCents: args.amountCents,
+          paidOn: args.paidOn,
+          category: args.category,
+        })
+        .returning({ id: schema.revenueEntries.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível lançar o recebimento.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  deleteRevenue: defineAction({
+    description: "Remove um lançamento do faturamento.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.revenueEntries)
+        .where(
+          and(
+            eq(schema.revenueEntries.id, args.id),
+            eq(schema.revenueEntries.clinicId, args.clinicId),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // -------------------------------------------------------- reativação
+  draftOutreach: defineAction({
+    description: "O agente escreve a mensagem de retorno para um paciente inativo, usando só os dados da clínica.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      patientId: z.number().int().positive(),
+    }),
+    response: z.object({ message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const clinic = await loadClinic(ctx, args.clinicId);
+      const patient = await loadPatientInClinic(ctx, args.clinicId, args.patientId);
+      const firstName = patient.name.split(" ")[0] ?? patient.name;
+      const result = await ctx.inference.complete(
+        `Escreva uma mensagem curta de WhatsApp da clínica "${clinic.name}" para o paciente ${patient.name} (chame de ${firstName}), que está sem visitar a clínica${patient.lastVisit ? ` desde ${patient.lastVisit}` : ""}. Convide para um retorno/avaliação e ofereça ajuda para marcar um horário. Tom acolhedor, no máximo 4 linhas, sem inventar preços, promoções ou serviços que não estejam nas regras. Nome da atendente: ${clinic.attendantName}. Regras da clínica: ${clinic.rules || "nenhuma regra extra"}.`,
+        { schema: z.object({ message: z.string().min(1).max(1200) }) },
+      );
+      return { message: result.message };
+    },
+  }),
+
+  saveOutreach: defineAction({
+    description: "Registra uma mensagem de reativação na fila de contato do paciente inativo.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      patientId: z.number().int().positive(),
+      message: z.string().trim().min(1).max(2000),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      await loadPatientInClinic(ctx, args.clinicId, args.patientId);
+      const result = await db
+        .insert(schema.outreach)
+        .values({
+          clinicId: args.clinicId,
+          patientId: args.patientId,
+          message: args.message,
+        })
+        .returning({ id: schema.outreach.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível registrar o contato.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  setOutreachStatus: defineAction({
+    description: "Atualiza o andamento de um contato de reativação (enviado, respondido, agendado).",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+      status: z.enum(["pendente", "enviado", "respondido", "agendado"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      const row = await loadOutreachInClinic(ctx, args.clinicId, args.id);
+      await db
+        .update(schema.outreach)
+        .set({ status: args.status })
+        .where(
+          and(
+            eq(schema.outreach.id, args.id),
+            eq(schema.outreach.clinicId, args.clinicId),
+          ),
+        );
+      if (args.status === "agendado") {
+        await db
+          .update(schema.patients)
+          .set({ status: "ativo" })
+          .where(
+            and(
+              eq(schema.patients.id, row.patientId),
+              eq(schema.patients.clinicId, args.clinicId),
+            ),
+          );
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // --------------------------------------------------------- lembretes
+  markReminderSent: defineAction({
+    description: "Marca um lembrete de consulta (24h ou 1h) como enviado.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      id: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.reminders)
+        .set({ status: "enviado" })
+        .where(
+          and(
+            eq(schema.reminders.id, args.id),
+            eq(schema.reminders.clinicId, args.clinicId),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ------------------------------------------------- site oficial -> IA
+  importFromWebsite: defineAction({
+    description: "Manda um agente ler o site oficial da clínica e extrair as informações para o painel.",
+    request: z.object({ clinicId: z.number().int().positive() }),
+    response: z.object({ started: z.boolean(), detail: z.string() }),
+    async handler(ctx, args) {
+      const clinic = await loadClinic(ctx, args.clinicId);
+      if (!clinic.websiteUrl.trim()) {
+        throw new Error(
+          "Informe o site oficial da clínica nas configurações antes de importar.",
+        );
+      }
+      const res = await ctx.agent.spawnTask(
+        `Leia o site oficial da clínica "${clinic.name}" no endereço ${clinic.websiteUrl} (abra a página inicial e, se houver, as páginas de serviços, sobre e contato do mesmo site). Extraia SOMENTE o que estiver escrito no site: especialidades, serviços oferecidos, endereço, telefones, horários publicados, convênios/planos aceitos e qualquer informação útil para uma atendente responder pacientes. Não invente preços nem informações que não estejam no site. Ao terminar, salve o resultado chamando a ação applyWebsiteImport do artefato ms-sistema-completo (artifact.invoke_action, slug "ms-sistema-completo") com os argumentos {"clinicId": ${clinic.id}, "knowledge": "<texto organizado com tudo que foi extraído, em português, em tópicos curtos>"}. Se o site não puder ser lido, chame applyWebsiteImport com um texto explicando que o site não pôde ser lido.`,
+        {
+          expectsAction: "applyWebsiteImport",
+          dedupeKey: `ms-website-import-${clinic.id}`,
+        },
+      );
+      if (!res.ok) {
+        return {
+          started: false,
+          detail: "Não foi possível iniciar a leitura do site agora. Tente de novo em instantes.",
+        };
+      }
+      ctx.invalidateQueries();
+      return {
+        started: true,
+        detail:
+          "A leitura do site começou. As informações extraídas aparecem nas configurações da clínica em alguns instantes.",
+      };
+    },
+  }),
+
+  applyWebsiteImport: defineAction({
+    description: "Recebe as informações extraídas do site oficial e grava no conhecimento da clínica.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      knowledge: z.string().min(1).max(8000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      const db = ctx.db<typeof schema>();
+      await loadClinic(ctx, args.clinicId);
+      await db
+        .update(schema.clinics)
+        .set({ knowledge: args.knowledge })
+        .where(eq(schema.clinics.id, args.clinicId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ------------------------------------------------------------ agente
+  testAgent: defineAction({
+    description: "Testa o agente de atendimento: responde como a atendente da clínica, usando só os dados gravados no painel.",
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      message: z.string().trim().min(1).max(1000),
+      history: z
+        .array(
+          z.object({
+            role: z.enum(["patient", "agent"]),
+            text: z.string().max(1000),
+          }),
+        )
+        .max(20)
+        .default([]),
+    }),
+    response: z.object({ reply: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const clinic = await loadClinic(ctx, args.clinicId);
+      const services = await db
+        .select()
+        .from(schema.services)
+        .where(eq(schema.services.clinicId, args.clinicId));
+      const plans = await db
+        .select()
+        .from(schema.clinicPlans)
+        .where(eq(schema.clinicPlans.clinicId, args.clinicId));
+      const activeServices = services.filter((s) => s.active === 1);
+      const activePlans = plans.filter((p) => p.active === 1);
+      const servicesText =
+        activeServices.length > 0
+          ? activeServices
+              .map(
+                (s) =>
+                  `- ${s.name}: ${brl(s.priceCents)} (duração ${s.durationMin} min)${s.description ? ` — ${s.description}` : ""}`,
+              )
+              .join("\n")
+          : "Nenhum serviço cadastrado.";
+      const plansText =
+        activePlans.length > 0
+          ? activePlans
+              .map(
+                (p) =>
+                  `- ${p.name}: ${brl(p.priceCents)}${p.description ? ` — ${p.description}` : ""}`,
+              )
+              .join("\n")
+          : "Nenhum plano cadastrado.";
+      const historyText = args.history
+        .map((h) => `${h.role === "patient" ? "Paciente" : clinic.attendantName}: ${h.text}`)
+        .join("\n");
+      const result = await ctx.inference.complete(
+        `Conversa até aqui:\n${historyText || "(início da conversa)"}\n\nNova mensagem do paciente: ${args.message}\n\nResponda como ${clinic.attendantName}, a atendente da clínica.`,
+        {
+          system: `Você é ${clinic.attendantName}, a atendente virtual da clínica "${clinic.name}"${clinic.specialty ? ` (${clinic.specialty})` : ""}${clinic.city ? `, em ${clinic.city}` : ""}, atendendo um paciente no WhatsApp.
+
+REGRAS INEGOCIÁVEIS:
+- Use SOMENTE as informações abaixo. Nunca invente preços, horários, serviços, planos, endereços ou condições que não estejam aqui.
+- Se o paciente perguntar algo que não está nas informações, diga com educação que vai confirmar com a equipe da clínica e que retornam em seguida — não chute.
+- Cumpra sempre as regras definidas pelo dono da clínica.
+- Para agendar, ofereça ajuda e peça nome e preferência de dia/horário dentro do horário de funcionamento.
+- Seja acolhedora, breve e clara, em português do Brasil.
+
+HORÁRIO DE FUNCIONAMENTO: ${formatHours(clinic.hoursJson)}
+
+SERVIÇOS E PREÇOS:
+${servicesText}
+
+PLANOS DA CLÍNICA:
+${plansText}
+
+INFORMAÇÕES DA CLÍNICA (site oficial e painel):
+${clinic.knowledge || "Nenhuma informação adicional cadastrada."}
+
+REGRAS DEFINIDAS PELO DONO DA CLÍNICA:
+${clinic.rules || "Nenhuma regra adicional cadastrada."}
+
+CONTATO DA CLÍNICA: telefone/WhatsApp ${clinic.phone || "não informado"}, e-mail ${clinic.email || "não informado"}.`,
+          schema: z.object({ reply: z.string().min(1).max(1500) }),
+        },
+      );
+      return { reply: result.reply };
+    },
+  }),
+} satisfies ActionsModule;
