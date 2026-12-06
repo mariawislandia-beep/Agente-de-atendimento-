@@ -152,6 +152,7 @@ async function saveDb(db) {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
       "x-vercel-blob-add-random-suffix": "0",
+      "x-api-version": "7",
     },
     body: text,
     signal: AbortSignal.timeout(8000),
@@ -442,13 +443,70 @@ const Actions = {
   ping: {
     read: true,
     async handler(db) {
+      const tokenPresent = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+      let blobListStatus = null;
+      let blobListError = "";
+      if (process.env.MS_DB_FILE) {
+        blobListStatus = "arquivo-local";
+      } else if (tokenPresent) {
+        try {
+          const res = await fetch(`${BLOB_API}/?prefix=${encodeURIComponent(DB_PATHNAME)}&limit=1`, {
+            headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
+            signal: AbortSignal.timeout(8000),
+          });
+          blobListStatus = res.status;
+          if (!res.ok) blobListError = (await res.text()).slice(0, 200);
+        } catch (e) {
+          blobListError = String(e && e.message ? e.message : e).slice(0, 200);
+        }
+      }
       return {
         ok: true,
         store: process.env.MS_DB_FILE ? "arquivo-local" : "vercel-blob",
         clinics: db.clinics.length,
         owners: db.owners.length,
         version: db.version || 1,
+        tokenPresent,
+        blobListStatus,
+        blobListError,
+        dbUrlCached: Boolean(cachedDbUrl),
       };
+    },
+  },
+
+  diagBlobWrite: {
+    read: true,
+    async handler() {
+      // Diagnóstico temporário: testa PUT + GET no Blob e devolve só os
+      // códigos de status (nenhum segredo, nenhum dado do banco).
+      const token = process.env.BLOB_READ_WRITE_TOKEN;
+      if (!token) return { tokenPresent: false };
+      const putRes = await fetch(`${BLOB_API}/ms-diag.json`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "x-vercel-blob-add-random-suffix": "0",
+          "x-api-version": "7",
+        },
+        body: JSON.stringify({ diag: true, at: Date.now() }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const putText = (await putRes.text()).slice(0, 300);
+      let getStatus = null;
+      let putUrl = "";
+      try {
+        const parsed = JSON.parse(putText);
+        putUrl = parsed.url || "";
+      } catch { /* ignore */ }
+      if (putUrl) {
+        const getRes = await fetch(putUrl, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        getStatus = getRes.status;
+      }
+      return { tokenPresent: true, putStatus: putRes.status, putText, getStatus };
     },
   },
 
