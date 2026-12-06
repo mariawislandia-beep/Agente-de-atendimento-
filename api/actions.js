@@ -780,39 +780,6 @@ const Actions = {
     },
   },
 
-  // Ação temporária de limpeza (remover após uso): apaga as cópias
-  // órfãs ms-db-*.json e ms-diag-*.json criadas quando o PUT usava o
-  // header errado e o Blob acrescentava sufixo aleatório. Mantém o
-  // documento canônico ms-db.json.
-  cleanupOrphans: {
-    read: true,
-    async handler() {
-      const token = process.env.BLOB_READ_WRITE_TOKEN;
-      if (!token) return { deleted: 0, kept: [] };
-      const urls = [];
-      for (const prefix of ["ms-db", "ms-diag"]) {
-        const res = await fetch(`${BLOB_API}/?prefix=${encodeURIComponent(prefix)}&limit=100`, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!res.ok) continue;
-        const body = await res.json().catch(() => null);
-        const blobs = body && Array.isArray(body.blobs) ? body.blobs : [];
-        for (const b of blobs) {
-          if (b.pathname !== DB_PATHNAME && typeof b.url === "string") urls.push(b.url);
-        }
-      }
-      if (urls.length === 0) return { deleted: 0, kept: [] };
-      const delRes = await fetch(`${BLOB_API}/delete`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ urls }),
-        signal: AbortSignal.timeout(8000),
-      });
-      return { deleted: delRes.ok ? urls.length : 0, deleteStatus: delRes.status, kept: [] };
-    },
-  },
-
   loginAdmin: {
     read: true,
     async handler(db, args) {
