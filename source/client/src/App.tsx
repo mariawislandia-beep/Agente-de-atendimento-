@@ -3130,27 +3130,31 @@ export function App() {
             </span>
             <span className="hidden sm:inline">Atendimento p/ clínicas</span>
           </button>
-          <nav className="ml-auto flex min-w-0 flex-nowrap items-center gap-1.5 sm:gap-2" aria-label="Navegação principal">
-            <button
-              type="button"
-              onClick={() => setView({ kind: "auth", tab: "entrar" })}
-              aria-pressed={view.kind === "auth"}
-              className={`ms-float-btn ms-float-btn-2 inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-bold ring-1 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:gap-2 sm:px-4 sm:py-2 sm:text-base ${
-                view.kind === "auth"
-                  ? "bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] text-white ring-white/40"
-                  : "bg-[var(--surface)]/70 text-[var(--text)] ring-[var(--border)] backdrop-blur"
-              }`}
-            >
-              <Lock size={13} aria-hidden className="shrink-0 sm:size-[15px]" /> Entrar
-            </button>
-            <button
-              type="button"
-              onClick={() => setView({ kind: "auth", tab: "cadastro" })}
-              className="ms-float-btn ms-float-btn-3 whitespace-nowrap rounded-full bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] px-2.5 py-1.5 text-xs font-bold text-white ring-1 ring-white/40 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:px-4 sm:py-2 sm:text-base"
-            >
-              Criar conta
-            </button>
-          </nav>
+          {/* Entrar / Criar conta só fazem sentido antes do login: depois de
+              entrar (painel dos donos ou painel da clínica) eles somem. */}
+          {(view.kind === "vendas" || view.kind === "auth") && (
+            <nav className="ml-auto flex min-w-0 flex-nowrap items-center gap-1.5 sm:gap-2" aria-label="Navegação principal">
+              <button
+                type="button"
+                onClick={() => setView({ kind: "auth", tab: "entrar" })}
+                aria-pressed={view.kind === "auth"}
+                className={`ms-float-btn ms-float-btn-2 inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-bold ring-1 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:gap-2 sm:px-4 sm:py-2 sm:text-base ${
+                  view.kind === "auth"
+                    ? "bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] text-white ring-white/40"
+                    : "bg-[var(--surface)]/70 text-[var(--text)] ring-[var(--border)] backdrop-blur"
+                }`}
+              >
+                <Lock size={13} aria-hidden className="shrink-0 sm:size-[15px]" /> Entrar
+              </button>
+              <button
+                type="button"
+                onClick={() => setView({ kind: "auth", tab: "cadastro" })}
+                className="ms-float-btn ms-float-btn-3 whitespace-nowrap rounded-full bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] px-2.5 py-1.5 text-xs font-bold text-white ring-1 ring-white/40 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:px-4 sm:py-2 sm:text-base"
+              >
+                Criar conta
+              </button>
+            </nav>
+          )}
         </div>
       </header>
 
