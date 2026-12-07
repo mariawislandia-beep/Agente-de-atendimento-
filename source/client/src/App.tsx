@@ -752,9 +752,11 @@ function OwnersSection() {
 
 function SuperAdmin({
   onOpenClinic,
+  onLogout,
   adminName = "",
 }: {
   onOpenClinic: (id: number) => void;
+  onLogout: () => void;
   adminName?: string;
 }) {
   const queryClient = useQueryClient();
@@ -795,12 +797,24 @@ function SuperAdmin({
 
   return (
     <main className="mx-auto max-w-6xl px-4 py-8">
-      <h1 className="font-display text-2xl font-bold text-[var(--text)] md:text-3xl">
-        Painel dos donos — todas as clínicas
-      </h1>
-      <p className="mt-1 text-[var(--dim)]">
-        Acompanhe, ative, bloqueie e defina o plano de cada clínica.
-      </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-[var(--text)] md:text-3xl">
+            Painel dos donos — todas as clínicas
+          </h1>
+          <p className="mt-1 text-[var(--dim)]">
+            Acompanhe, ative, bloqueie e defina o plano de cada clínica.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onLogout}
+          aria-label="Sair do painel dos donos"
+          className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 font-bold text-[var(--danger)] transition hover:bg-[var(--surface-2)]"
+        >
+          <LogOut size={17} aria-hidden /> Sair
+        </button>
+      </div>
       {adminName && (
         <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-2)] px-3 py-1 text-sm font-bold text-[var(--text)]">
           <ShieldCheck size={14} aria-hidden className="text-[var(--accent)]" />
@@ -3252,7 +3266,12 @@ function ClinicPanel({
     queryKey: ["clinic-panel", clinicId],
     queryFn: () => api.getClinicPanel({ clinicId }),
   });
-  const [tab, setTab] = useState<PanelTab>("visao");
+  // Aba ativa do menu lateral persistida por clínica: atualizar a
+  // página (F5) volta para a MESMA aba, não para a Dashboard.
+  const [tab, setTab] = useState<PanelTab>(() => loadClinicTab(clinicId));
+  useEffect(() => {
+    saveClinicTab(clinicId, tab);
+  }, [clinicId, tab]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [focusPatient, setFocusPatient] = useState<number | null>(null);
   const data = panel.data;
@@ -3496,9 +3515,141 @@ type View =
   | { kind: "admin" }
   | { kind: "clinica"; clinicId: number; from: "auth" | "admin" | "vendas" };
 
+/* ---------------------------------------------------- sessão persistida */
+
+// A sessão (quem entrou) e a tela atual ficam gravadas no aparelho, para
+// atualizar a página (F5) NÃO voltar para o login nem para a página de
+// vendas: a pessoa reabre exatamente onde estava — painel da clínica,
+// painel dos donos e a aba ativa do menu lateral. NENHUMA senha ou token
+// é gravado: só o tipo de tela, o id da clínica e o nome do dono. Só o
+// botão Sair encerra a sessão; atualizar a página, nunca.
+const SESSION_KEY = "ms-session-v1";
+
+const PANEL_TABS: readonly PanelTab[] = [
+  "visao",
+  "whatsapp",
+  "agenda",
+  "pacientes",
+  "catalogo",
+  "faturamento",
+  "reativacao",
+  "lembretes",
+  "agente",
+  "config",
+  "perfil",
+  "suporte",
+];
+
+function clinicTabStorageKey(clinicId: number): string {
+  return `ms-clinic-tab-${clinicId}`;
+}
+
+function loadClinicTab(clinicId: number): PanelTab {
+  try {
+    const raw = window.localStorage.getItem(clinicTabStorageKey(clinicId));
+    if (raw && (PANEL_TABS as readonly string[]).includes(raw)) {
+      return raw as PanelTab;
+    }
+  } catch {
+    /* sem persistência disponível — começa na Dashboard */
+  }
+  return "visao";
+}
+
+function saveClinicTab(clinicId: number, tab: PanelTab): void {
+  try {
+    window.localStorage.setItem(clinicTabStorageKey(clinicId), tab);
+  } catch {
+    /* sem persistência disponível — a aba fica só nesta sessão */
+  }
+}
+
+function clearClinicTab(clinicId: number): void {
+  try {
+    window.localStorage.removeItem(clinicTabStorageKey(clinicId));
+  } catch {
+    /* nada a limpar */
+  }
+}
+
+function isValidView(v: unknown): v is View {
+  if (typeof v !== "object" || v === null) return false;
+  const kind = (v as { kind?: unknown }).kind;
+  if (kind === "vendas" || kind === "admin") return true;
+  if (kind === "auth") {
+    const tab = (v as { tab?: unknown }).tab;
+    return tab === "entrar" || tab === "cadastro";
+  }
+  if (kind === "clinica") {
+    const clinicId = (v as { clinicId?: unknown }).clinicId;
+    const from = (v as { from?: unknown }).from;
+    return (
+      typeof clinicId === "number" &&
+      Number.isFinite(clinicId) &&
+      clinicId > 0 &&
+      (from === "auth" || from === "admin" || from === "vendas")
+    );
+  }
+  return false;
+}
+
+type StoredSession = { view: View; adminName: string };
+
+function loadStoredSession(): StoredSession | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const view = (parsed as { view?: unknown }).view;
+    const adminName = (parsed as { adminName?: unknown }).adminName;
+    if (!isValidView(view)) return null;
+    return { view, adminName: typeof adminName === "string" ? adminName : "" };
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredSession(session: StoredSession): void {
+  try {
+    window.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  } catch {
+    /* sem persistência disponível — a sessão fica só na memória */
+  }
+}
+
+function clearStoredSession(): void {
+  try {
+    window.localStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* nada a limpar */
+  }
+}
+
 export function App() {
-  const [view, setView] = useState<View>({ kind: "vendas" });
-  const [adminName, setAdminName] = useState("");
+  // Restaura a sessão salva ANTES da primeira pintura: quem já entrou
+  // reabre direto no painel onde estava, sem passar pelo login.
+  const [initialSession] = useState<StoredSession | null>(() =>
+    loadStoredSession(),
+  );
+  const [view, setView] = useState<View>(
+    () => initialSession?.view ?? { kind: "vendas" },
+  );
+  const [adminName, setAdminName] = useState<string>(
+    () => initialSession?.adminName ?? "",
+  );
+
+  // Toda mudança de tela/nome é gravada na hora: F5 restaura igual.
+  useEffect(() => {
+    saveStoredSession({ view, adminName });
+  }, [view, adminName]);
+
+  // Sair de verdade: apaga a sessão gravada e volta para o login.
+  const endSessionToLogin = () => {
+    clearStoredSession();
+    setAdminName("");
+    setView({ kind: "auth", tab: "entrar" });
+  };
   return (
     <div className="min-h-screen bg-[var(--bg)] font-[family-name:var(--font-body)]">
       <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--surface)]/90 pt-safe backdrop-blur">
@@ -3561,6 +3712,7 @@ export function App() {
       {view.kind === "admin" && (
         <SuperAdmin
           adminName={adminName}
+          onLogout={endSessionToLogin}
           onOpenClinic={(id) => setView({ kind: "clinica", clinicId: id, from: "admin" })}
         />
       )}
@@ -3575,15 +3727,18 @@ export function App() {
                 ? "Voltar ao login"
                 : "Voltar à página de vendas"
           }
-          onExit={() =>
-            setView(
-              view.from === "admin"
-                ? { kind: "admin" }
-                : view.from === "auth"
-                  ? { kind: "auth", tab: "entrar" }
-                  : { kind: "vendas" },
-            )
-          }
+          onExit={() => {
+            if (view.from === "admin") {
+              // Veio do painel dos donos: Sair da clínica volta para lá,
+              // sem encerrar a sessão do dono.
+              setView({ kind: "admin" });
+            } else {
+              // Sair da clínica encerra a sessão gravada: a próxima
+              // abertura cai no login, não neste painel.
+              clearClinicTab(view.clinicId);
+              endSessionToLogin();
+            }
+          }}
         />
       )}
 
