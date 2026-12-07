@@ -3379,14 +3379,10 @@ function ClinicPanel({
         <LogOut size={19} aria-hidden className="shrink-0" />
         <span className="min-w-0 flex-1 truncate">Sair</span>
       </button>
-      <p className="px-3 pt-1 text-xs font-semibold text-[var(--dim)]">{exitLabel}</p>
     </div>
   );
   return (
     <main className="mx-auto max-w-7xl px-4 py-6">
-      <button type="button" className="mb-4 inline-flex items-center gap-1 font-bold text-[var(--accent)] lg:hidden" onClick={onExit}>
-        ← {exitLabel}
-      </button>
       {panel.isPending && <p className="text-[var(--dim)]">Carregando o painel da clínica…</p>}
       {panel.error && (
         <p role="alert" className="font-semibold text-[var(--danger)]">
