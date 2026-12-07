@@ -14,6 +14,7 @@ CalendarClock,
 CalendarPlus,
 Check,
 ChevronRight,
+CircleUserRound,
 Clock3,
 Crown,
 ExternalLink,
@@ -23,7 +24,9 @@ Frame,
 Globe,
 KeyRound,
 LayoutDashboard,
+LifeBuoy,
 Lock,
+LogOut,
 Maximize2,
 Menu,
 MessageCircle,
@@ -998,7 +1001,9 @@ type PanelTab =
   | "reativacao"
   | "lembretes"
   | "agente"
-  | "config";
+  | "config"
+  | "perfil"
+  | "suporte";
 
 const KAPSO_URL = "https://kapso.com/whatsapp-cloud-api";
 const KAPSO_SIGNUP_URL = "https://app.kapso.ai/users/sign_up";
@@ -3043,6 +3048,195 @@ function SettingsTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
   );
 }
 
+/* ------------------------------------------------------ perfil e suporte */
+
+function ProfileTab({
+  panel,
+  go,
+}: {
+  panel: Panel;
+  go: (tab: PanelTab) => void;
+}) {
+  const c = panel.clinic;
+  const rows: Array<{ label: string; value: string }> = [
+    { label: "Nome da clínica", value: c.name || "—" },
+    { label: "Dono / responsável", value: c.ownerName || "—" },
+    { label: "E-mail de acesso", value: c.email || "—" },
+    { label: "Telefone", value: c.phone || "—" },
+    { label: "Especialidade", value: c.specialty || "—" },
+    { label: "Cidade", value: c.city || "—" },
+    { label: "Site oficial", value: c.websiteUrl || "—" },
+    { label: "Nome da atendente do agente", value: c.attendantName || "—" },
+    {
+      label: "WhatsApp do atendimento",
+      value: c.whatsappConnected
+        ? `Conectado${c.whatsappNumber ? ` · ${c.whatsappNumber}` : ""}`
+        : "Não conectado",
+    },
+    {
+      label: "Cliente desde",
+      value: c.createdAt ? new Date(c.createdAt).toLocaleDateString("pt-BR") : "—",
+    },
+  ];
+  return (
+    <div className="space-y-6">
+      <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-2)] text-[var(--accent)]">
+            <CircleUserRound size={26} aria-hidden />
+          </span>
+          <div className="min-w-0">
+            <h2 className="font-display text-xl font-bold text-[var(--text)]">Perfil da clínica</h2>
+            <p className="text-sm text-[var(--dim)]">
+              Os dados da sua conta na MS. Para corrigir qualquer informação, use o botão de editar.
+            </p>
+          </div>
+          <span className="ml-auto">
+            <StatusBadge status={c.status} />
+          </span>
+        </div>
+        <dl className="mt-5 grid gap-3 sm:grid-cols-2">
+          {rows.map((r) => (
+            <div key={r.label} className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+              <dt className="text-xs font-extrabold uppercase tracking-wider text-[var(--dim)]">
+                {r.label}
+              </dt>
+              <dd className="mt-0.5 break-words font-bold text-[var(--text)]">{r.value}</dd>
+            </div>
+          ))}
+        </dl>
+        <button
+          type="button"
+          onClick={() => go("config")}
+          className={`${btnPrimary} mt-5`}
+        >
+          <Pencil size={16} aria-hidden /> Editar dados em Configurações
+        </button>
+      </section>
+
+      <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
+        <h3 className="font-display flex items-center gap-2 text-lg font-bold text-[var(--text)]">
+          <Wallet size={20} className="text-[var(--accent)]" aria-hidden /> Assinatura
+        </h3>
+        <div className="mt-3 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <span className="font-display text-2xl font-extrabold text-[var(--text)]">
+            {c.lifetime ? "Conta vitalícia" : `${brl(c.monthlyPriceCents)}/mês`}
+          </span>
+          <span className="font-semibold text-[var(--dim)]">{c.planName}</span>
+        </div>
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          {c.lifetime
+            ? "Sua conta tem acesso para sempre, sem mensalidade."
+            : "Plano mensal da sua clínica na MS. Mudanças de plano são feitas pela equipe da MS."}
+        </p>
+      </section>
+    </div>
+  );
+}
+
+function SupportTab({
+  panel,
+  go,
+}: {
+  panel: Panel;
+  go: (tab: PanelTab) => void;
+}) {
+  const c = panel.clinic;
+  const topics: Array<{
+    icon: typeof MessageCircle;
+    title: string;
+    text: string;
+    actionLabel: string;
+    tab: PanelTab;
+  }> = [
+    {
+      icon: MessageCircle,
+      title: "WhatsApp não está atendendo",
+      text: c.whatsappConnected
+        ? "Seu WhatsApp está conectado. Se o agente parou de responder, confira a conexão e teste o agente."
+        : "Seu WhatsApp ainda não está conectado. Conecte o número da clínica para o agente começar a atender.",
+      actionLabel: c.whatsappConnected ? "Ver a conexão do WhatsApp" : "Conectar o WhatsApp",
+      tab: "whatsapp",
+    },
+    {
+      icon: Bot,
+      title: "O agente respondeu algo errado",
+      text: "O agente só responde com o que está no seu painel: serviços, preços, horários, planos e regras. Corrija a informação em Configurações e teste de novo.",
+      actionLabel: "Abrir Configurações",
+      tab: "config",
+    },
+    {
+      icon: BellRing,
+      title: "Lembretes dos pacientes",
+      text: "Os lembretes de 1 dia e de 1 hora antes das consultas ficam na lista de Lembretes, prontos para você acompanhar.",
+      actionLabel: "Ver Lembretes",
+      tab: "lembretes",
+    },
+    {
+      icon: CalendarClock,
+      title: "Dúvida na agenda",
+      text: "Consultas agendadas, confirmadas, concluídas e canceladas ficam organizadas na Agenda da clínica.",
+      actionLabel: "Abrir a Agenda",
+      tab: "agenda",
+    },
+  ];
+  return (
+    <div className="space-y-6">
+      <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
+        <div className="flex items-center gap-3">
+          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-2)] text-[var(--accent)]">
+            <LifeBuoy size={26} aria-hidden />
+          </span>
+          <div>
+            <h2 className="font-display text-xl font-bold text-[var(--text)]">Suporte</h2>
+            <p className="text-sm text-[var(--dim)]">
+              Os problemas mais comuns se resolvem aqui mesmo, em poucos toques:
+            </p>
+          </div>
+        </div>
+        <div className="mt-5 grid gap-3 md:grid-cols-2">
+          {topics.map((t) => (
+            <article
+              key={t.title}
+              className="flex flex-col rounded-2xl bg-[var(--surface-2)] p-4"
+            >
+              <h3 className="flex items-center gap-2 font-bold text-[var(--text)]">
+                <t.icon size={18} aria-hidden className="shrink-0 text-[var(--accent)]" />
+                {t.title}
+              </h3>
+              <p className="mt-1.5 flex-1 text-sm text-[var(--dim)]">{t.text}</p>
+              <button
+                type="button"
+                onClick={() => go(t.tab)}
+                className="mt-3 inline-flex items-center gap-1 self-start font-bold text-[var(--accent)]"
+              >
+                {t.actionLabel} <ArrowRight size={15} aria-hidden />
+              </button>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
+        <h3 className="font-display text-lg font-bold text-[var(--text)]">
+          Não resolveu? Fale com a equipe da MS
+        </h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          Para plano, cobrança ou qualquer problema que continue, fale com a equipe da MS
+          pelo canal onde você contratou o serviço. Tenha em mãos o nome da clínica
+          {" "}(<strong className="text-[var(--text)]">{c.name}</strong>) e o e-mail da conta
+          {c.email ? (
+            <>
+              {" "}(<strong className="text-[var(--text)]">{c.email}</strong>)
+            </>
+          ) : null}
+          {" "}— assim seu atendimento é localizado na hora.
+        </p>
+      </section>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------- o painel */
 
 function ClinicPanel({
@@ -3114,6 +3308,13 @@ function ClinicPanel({
         { key: "config", label: "Configurações", icon: Settings2 },
       ],
     },
+    {
+      title: "Conta",
+      items: [
+        { key: "perfil", label: "Perfil", icon: CircleUserRound },
+        { key: "suporte", label: "Suporte", icon: LifeBuoy },
+      ],
+    },
   ];
   const activeLabel =
     navGroups.flatMap((g) => g.items).find((i) => i.key === tab)?.label ?? "Dashboard";
@@ -3166,6 +3367,21 @@ function ClinicPanel({
       ))}
     </nav>
   );
+  // Rodapé do menu: Sair fica sempre visível, no fim da lista de funções.
+  const renderExit = () => (
+    <div className="mt-6 border-t border-[var(--border)] pt-4">
+      <button
+        type="button"
+        onClick={onExit}
+        aria-label={`Sair — ${exitLabel}`}
+        className="flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left font-bold text-[var(--danger)] transition hover:bg-[var(--surface-2)]"
+      >
+        <LogOut size={19} aria-hidden className="shrink-0" />
+        <span className="min-w-0 flex-1 truncate">Sair</span>
+      </button>
+      <p className="px-3 pt-1 text-xs font-semibold text-[var(--dim)]">{exitLabel}</p>
+    </div>
+  );
   return (
     <main className="mx-auto max-w-7xl px-4 py-6">
       <button type="button" className="mb-4 inline-flex items-center gap-1 font-bold text-[var(--accent)] lg:hidden" onClick={onExit}>
@@ -3213,13 +3429,7 @@ function ClinicPanel({
             {/* Menu lateral fixo (telas grandes) */}
             <aside className="sticky top-24 hidden w-64 shrink-0 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)] lg:block">
               {renderNav()}
-              <button
-                type="button"
-                onClick={onExit}
-                className="mt-6 flex w-full items-center gap-2 rounded-2xl px-3 py-2.5 text-left font-bold text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
-              >
-                ← {exitLabel}
-              </button>
+              {renderExit()}
             </aside>
 
             {/* Menu no celular: botão que abre a lista de funções */}
@@ -3245,6 +3455,7 @@ function ClinicPanel({
                   className="mt-2 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]"
                 >
                   {renderNav()}
+                  {renderExit()}
                 </div>
               )}
             </div>
@@ -3271,6 +3482,8 @@ function ClinicPanel({
               {tab === "lembretes" && <RemindersTab panel={data} clinicId={clinicId} />}
               {tab === "agente" && <AgentTab panel={data} clinicId={clinicId} />}
               {tab === "config" && <SettingsTab panel={data} clinicId={clinicId} />}
+              {tab === "perfil" && <ProfileTab panel={data} go={go} />}
+              {tab === "suporte" && <SupportTab panel={data} go={go} />}
             </div>
           </div>
         </>
