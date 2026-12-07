@@ -22,8 +22,10 @@ EyeOff,
 Frame,
 Globe,
 KeyRound,
+LayoutDashboard,
 Lock,
 Maximize2,
+Menu,
 MessageCircle,
 MessageCircleHeart,
 Pencil,
@@ -1050,8 +1052,29 @@ function Overview({
     { tab: "agenda", icon: CalendarClock, label: "Consultas futuras", value: String(upcoming.length), sub: "agendadas e confirmadas" },
     { tab: "lembretes", icon: BellRing, label: "Lembretes pendentes", value: String(pendingReminders.length), sub: "de 1 dia e de 1 hora antes", alert: pendingReminders.length > 0 },
   ];
+  const todayLabel = new Date().toLocaleDateString("pt-BR", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+  const todayKey = todayStr();
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const todays = panel.appointments.filter((a) => {
+    const d = new Date(a.startsAt);
+    const key = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    return key === todayKey && a.status !== "cancelado" && a.status !== "concluido";
+  });
+  const nextAppt = upcoming[0];
+  const timeOf = (iso: string) =>
+    new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
   return (
     <div>
+      <div className="mb-5">
+        <h2 className="font-display text-xl font-extrabold text-[var(--text)] md:text-2xl">
+          Dashboard — visão geral
+        </h2>
+        <p className="mt-0.5 capitalize text-[var(--dim)]">{todayLabel}</p>
+      </div>
       {!whatsappConnected ? (
         <section className="mb-5 rounded-3xl border-2 border-dashed border-[var(--accent)] bg-[var(--surface)] p-5">
           <div className="flex flex-wrap items-start gap-4">
@@ -1092,6 +1115,48 @@ function Overview({
           </button>
         </section>
       )}
+      <div className="mb-5 grid gap-3 sm:grid-cols-2">
+        <div className="rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]">
+          <p className="flex items-center gap-2 text-sm font-bold text-[var(--dim)]">
+            <CalendarClock size={16} aria-hidden className="text-[var(--accent)]" />
+            Consultas de hoje
+          </p>
+          <p className="font-display mt-1.5 text-2xl font-extrabold text-[var(--text)]">
+            {todays.length}
+          </p>
+          <p className="text-sm text-[var(--dim)]">
+            {todays.length > 0 && todays[0]
+              ? `Primeira às ${timeOf(todays[0].startsAt)} · ${todays[0].patientName}`
+              : "Nenhuma consulta marcada para hoje."}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => go("agenda")}
+          className="rounded-3xl bg-[var(--surface)] p-4 text-left ring-1 ring-[var(--border)] transition hover:ring-[var(--accent)]"
+        >
+          <p className="flex items-center gap-2 text-sm font-bold text-[var(--dim)]">
+            <Clock3 size={16} aria-hidden className="text-[var(--accent)]" />
+            Próxima consulta
+          </p>
+          {nextAppt ? (
+            <>
+              <p className="font-display mt-1.5 text-2xl font-extrabold text-[var(--text)]">
+                {timeOf(nextAppt.startsAt)}
+              </p>
+              <p className="text-sm text-[var(--dim)]">
+                {fmtDateTime(nextAppt.startsAt)} · {nextAppt.patientName}
+                {nextAppt.serviceName ? ` · ${nextAppt.serviceName}` : ""}
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="font-display mt-1.5 text-2xl font-extrabold text-[var(--text)]">—</p>
+              <p className="text-sm text-[var(--dim)]">Nenhuma consulta futura. Toque para agendar.</p>
+            </>
+          )}
+        </button>
+      </div>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
         {cards.map((c) => (
           <button
@@ -2994,24 +3059,116 @@ function ClinicPanel({
     queryFn: () => api.getClinicPanel({ clinicId }),
   });
   const [tab, setTab] = useState<PanelTab>("visao");
+  const [menuOpen, setMenuOpen] = useState(false);
   const [focusPatient, setFocusPatient] = useState<number | null>(null);
   const data = panel.data;
   const pendingReminders = data?.reminders.filter((r) => r.status === "pendente").length ?? 0;
-  const tabs: Array<{ key: PanelTab; label: string; badge?: number }> = [
-    { key: "visao", label: "Visão geral" },
-    { key: "whatsapp", label: data?.clinic.whatsappConnected ? "WhatsApp ✓" : "WhatsApp — conectar" },
-    { key: "agenda", label: "Agenda" },
-    { key: "pacientes", label: "Pacientes" },
-    { key: "catalogo", label: "Serviços e planos" },
-    { key: "faturamento", label: "Faturamento" },
-    { key: "reativacao", label: "Reativação" },
-    { key: "lembretes", label: "Lembretes", badge: pendingReminders },
-    { key: "agente", label: "Testar agente" },
-    { key: "config", label: "Configurações" },
+  const go = (t: PanelTab) => {
+    setTab(t);
+    setMenuOpen(false);
+  };
+  // Menu lateral: TODAS as funções do painel, organizadas em grupos.
+  type NavItem = {
+    key: PanelTab;
+    label: string;
+    icon: typeof LayoutDashboard;
+    badge?: number;
+    alert?: boolean;
+  };
+  const navGroups: Array<{ title: string; items: NavItem[] }> = [
+    {
+      title: "Visão geral",
+      items: [{ key: "visao", label: "Dashboard", icon: LayoutDashboard }],
+    },
+    {
+      title: "Atendimento",
+      items: [
+        {
+          key: "whatsapp",
+          label: "WhatsApp",
+          icon: MessageCircle,
+          alert: data ? !data.clinic.whatsappConnected : false,
+        },
+        { key: "agenda", label: "Agenda", icon: CalendarClock },
+        { key: "lembretes", label: "Lembretes", icon: BellRing, badge: pendingReminders },
+      ],
+    },
+    {
+      title: "Clientes",
+      items: [
+        { key: "pacientes", label: "Pacientes", icon: Users },
+        { key: "reativacao", label: "Reativação", icon: UserRoundPlus },
+      ],
+    },
+    {
+      title: "Gestão",
+      items: [
+        { key: "catalogo", label: "Serviços e planos", icon: Sparkles },
+        { key: "faturamento", label: "Faturamento", icon: PiggyBank },
+      ],
+    },
+    {
+      title: "Agente e ajustes",
+      items: [
+        { key: "agente", label: "Testar agente", icon: Bot },
+        { key: "config", label: "Configurações", icon: Settings2 },
+      ],
+    },
   ];
+  const activeLabel =
+    navGroups.flatMap((g) => g.items).find((i) => i.key === tab)?.label ?? "Dashboard";
+  const renderNav = () => (
+    <nav aria-label="Menu do painel da clínica" className="space-y-5">
+      {navGroups.map((g) => (
+        <div key={g.title}>
+          <p className="px-3 text-xs font-extrabold uppercase tracking-wider text-[var(--dim)]">
+            {g.title}
+          </p>
+          <ul className="mt-1.5 space-y-1">
+            {g.items.map((item) => {
+              const active = tab === item.key;
+              return (
+                <li key={item.key}>
+                  <button
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => go(item.key)}
+                    className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left font-bold transition ${
+                      active
+                        ? "bg-[var(--accent)] text-[var(--accent-ink)] shadow-[0_10px_24px_-12px_rgba(10,160,110,0.7)]"
+                        : "text-[var(--text)] hover:bg-[var(--surface-2)]"
+                    }`}
+                  >
+                    <item.icon size={19} aria-hidden className="shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                    {item.alert && !active && (
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full bg-[var(--warn)]"
+                        role="img"
+                        aria-label="WhatsApp ainda não conectado"
+                      />
+                    )}
+                    {item.badge ? (
+                      <span
+                        className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-bold ${
+                          active ? "bg-white/25 text-white" : "bg-[var(--danger)] text-white"
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    ) : null}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ))}
+    </nav>
+  );
   return (
-    <main className="mx-auto max-w-6xl px-4 py-6">
-      <button type="button" className="mb-4 inline-flex items-center gap-1 font-bold text-[var(--accent)]" onClick={onExit}>
+    <main className="mx-auto max-w-7xl px-4 py-6">
+      <button type="button" className="mb-4 inline-flex items-center gap-1 font-bold text-[var(--accent)] lg:hidden" onClick={onExit}>
         ← {exitLabel}
       </button>
       {panel.isPending && <p className="text-[var(--dim)]">Carregando o painel da clínica…</p>}
@@ -3052,51 +3209,69 @@ function ClinicPanel({
               </p>
             )}
           </div>
-          <div className="mt-5 flex flex-wrap gap-2" role="tablist" aria-label="Seções do painel da clínica">
-            {tabs.map((t) => (
+          <div className="mt-6 lg:flex lg:items-start lg:gap-6">
+            {/* Menu lateral fixo (telas grandes) */}
+            <aside className="sticky top-24 hidden w-64 shrink-0 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)] lg:block">
+              {renderNav()}
               <button
-                key={t.key}
                 type="button"
-                role="tab"
-                aria-selected={tab === t.key}
-                onClick={() => setTab(t.key)}
-                className={`rounded-full px-4 py-2 font-bold ${
-                  tab === t.key
-                    ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                    : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
-                }`}
+                onClick={onExit}
+                className="mt-6 flex w-full items-center gap-2 rounded-2xl px-3 py-2.5 text-left font-bold text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
               >
-                {t.label}
-                {t.badge ? (
-                  <span className="ml-2 rounded-full bg-[var(--danger)] px-2 py-0.5 text-xs font-bold text-white">
-                    {t.badge}
-                  </span>
-                ) : null}
+                ← {exitLabel}
               </button>
-            ))}
-          </div>
-          <div className="mt-6">
-            {tab === "visao" && <Overview panel={data} go={setTab} />}
-            {tab === "whatsapp" && <WhatsAppTab panel={data} clinicId={clinicId} />}
-            {tab === "agenda" && <AgendaTab panel={data} clinicId={clinicId} />}
-            {tab === "pacientes" && (
-              <PatientsTab
-                panel={data}
-                clinicId={clinicId}
-                onReactivate={(pid) => {
-                  setFocusPatient(pid);
-                  setTab("reativacao");
-                }}
-              />
-            )}
-            {tab === "catalogo" && <CatalogTab panel={data} clinicId={clinicId} />}
-            {tab === "faturamento" && <RevenueTab panel={data} clinicId={clinicId} />}
-            {tab === "reativacao" && (
-              <OutreachTab panel={data} clinicId={clinicId} focusPatientId={focusPatient} />
-            )}
-            {tab === "lembretes" && <RemindersTab panel={data} clinicId={clinicId} />}
-            {tab === "agente" && <AgentTab panel={data} clinicId={clinicId} />}
-            {tab === "config" && <SettingsTab panel={data} clinicId={clinicId} />}
+            </aside>
+
+            {/* Menu no celular: botão que abre a lista de funções */}
+            <div className="mb-4 lg:hidden">
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                aria-expanded={menuOpen}
+                aria-controls="menu-painel-clinica"
+                className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface)] px-4 py-3 font-bold text-[var(--text)] shadow-sm ring-1 ring-[var(--border)]"
+              >
+                <Menu size={20} aria-hidden className="shrink-0 text-[var(--accent)]" />
+                <span className="min-w-0 flex-1 truncate text-left">Menu · {activeLabel}</span>
+                <ChevronRight
+                  size={18}
+                  aria-hidden
+                  className={`shrink-0 text-[var(--dim)] transition ${menuOpen ? "rotate-90" : ""}`}
+                />
+              </button>
+              {menuOpen && (
+                <div
+                  id="menu-painel-clinica"
+                  className="mt-2 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]"
+                >
+                  {renderNav()}
+                </div>
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              {tab === "visao" && <Overview panel={data} go={go} />}
+              {tab === "whatsapp" && <WhatsAppTab panel={data} clinicId={clinicId} />}
+              {tab === "agenda" && <AgendaTab panel={data} clinicId={clinicId} />}
+              {tab === "pacientes" && (
+                <PatientsTab
+                  panel={data}
+                  clinicId={clinicId}
+                  onReactivate={(pid) => {
+                    setFocusPatient(pid);
+                    go("reativacao");
+                  }}
+                />
+              )}
+              {tab === "catalogo" && <CatalogTab panel={data} clinicId={clinicId} />}
+              {tab === "faturamento" && <RevenueTab panel={data} clinicId={clinicId} />}
+              {tab === "reativacao" && (
+                <OutreachTab panel={data} clinicId={clinicId} focusPatientId={focusPatient} />
+              )}
+              {tab === "lembretes" && <RemindersTab panel={data} clinicId={clinicId} />}
+              {tab === "agente" && <AgentTab panel={data} clinicId={clinicId} />}
+              {tab === "config" && <SettingsTab panel={data} clinicId={clinicId} />}
+            </div>
           </div>
         </>
       )}
