@@ -289,13 +289,65 @@ function iso(ms) {
 function brl(cents) {
   return (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
+// Hora amigável: "08:00" -> "8h", "18:30" -> "18h30".
+function friendlyTime(value) {
+  const m = String(value || "").match(/^(\d{1,2}):(\d{2})/);
+  if (!m) return String(value || "");
+  const hour = Number(m[1]);
+  return m[2] === "00" ? `${hour}h` : `${hour}h${m[2]}`;
+}
+// Horários agrupados e curtos: dias seguidos com o mesmo horário viram
+// uma faixa só ("de segunda a sexta, das 8h às 18h"), nunca dia por dia.
 function formatHours(hoursJson) {
   try {
     const parsed = JSON.parse(hoursJson);
     if (!Array.isArray(parsed) || parsed.length === 0) return "Não informado.";
-    return parsed
-      .map((h) => (h.closed ? `${h.day || ""}: fechado` : `${h.day || ""}: ${h.open || ""} às ${h.close || ""}`))
-      .join("; ");
+    const dayOrder = ["segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo"];
+    const normDay = (day) =>
+      String(day || "")
+        .toLowerCase()
+        .replace(/-feira$/, "")
+        .trim();
+    const entries = parsed
+      .map((h) => ({
+        day: normDay(h.day),
+        idx: dayOrder.indexOf(normDay(h.day)),
+        closed: Boolean(h.closed) || !h.open || !h.close,
+        open: h.open || "",
+        close: h.close || "",
+      }))
+      .filter((h) => h.day);
+    if (entries.length === 0) return "Não informado.";
+    if (entries.every((h) => h.idx >= 0)) entries.sort((a, b) => a.idx - b.idx);
+    const openGroups = [];
+    const closedDays = [];
+    for (const h of entries) {
+      if (h.closed) {
+        closedDays.push(h.day);
+        continue;
+      }
+      const last = openGroups[openGroups.length - 1];
+      if (last && last.open === h.open && last.close === h.close && h.idx === last.endIdx + 1) {
+        last.endDay = h.day;
+        last.endIdx = h.idx;
+      } else {
+        openGroups.push({ startDay: h.day, endDay: h.day, endIdx: h.idx, open: h.open, close: h.close });
+      }
+    }
+    if (openGroups.length === 0) return "Fechado todos os dias.";
+    const parts = openGroups.map((g) => {
+      const days = g.startDay === g.endDay ? g.startDay : `de ${g.startDay} a ${g.endDay}`;
+      return `${days}, das ${friendlyTime(g.open)} às ${friendlyTime(g.close)}`;
+    });
+    let text = parts.join("; ");
+    if (closedDays.length > 0 && closedDays.length < 7) {
+      const closedText =
+        closedDays.length === 1
+          ? `${closedDays[0]} fechado`
+          : `${closedDays.slice(0, -1).join(", ")} e ${closedDays[closedDays.length - 1]} fechado`;
+      text += ` (${closedText})`;
+    }
+    return text;
   } catch {
     return "Não informado.";
   }
@@ -749,10 +801,13 @@ async function agentReply(db, clinic, message, history) {
 
 REGRAS INEGOCIÁVEIS:
 - Use SOMENTE as informações abaixo. Nunca invente preços, horários, serviços, planos, endereços ou condições que não estejam aqui.
-- Se o paciente perguntar algo que não está nas informações, diga com educação que vai confirmar com a equipe da clínica e que retornam em seguida — não chute.
+- Respostas CURTAS, estilo WhatsApp: 1 a 3 frases curtas, direto ao ponto. Nada de despejar todas as informações de uma vez; responda só o que foi perguntado e ofereça o próximo passo.
+- Saudação ("oi", "bom dia"): cumprimente, apresente-se brevemente só na primeira mensagem e pergunte como pode ajudar. Nunca responda a uma saudação dizendo que vai confirmar algo com a equipe.
+- Agendamento, preços e horários que estão nas informações abaixo: responda DIRETO com esses dados, sem dizer que vai confirmar com a equipe. Para agendar, ofereça o serviço e pergunte a preferência de dia/horário dentro do funcionamento.
+- Horários: agrupe os dias com o mesmo horário ("de segunda a sexta, das 8h às 18h"), nunca liste dia por dia. Use hora amigável (8h, 18h30), não 08:00.
+- "Vou confirmar com a equipe" SÓ para informação que realmente NÃO está abaixo — nunca para saudação, agendamento, preço ou horário cadastrados. Nesse caso, diga com educação que vai confirmar e que retornam em seguida — não chute.
 - Cumpra sempre as regras definidas pelo dono da clínica.
-- Para agendar, ofereça ajuda e peça nome e preferência de dia/horário dentro do horário de funcionamento.
-- Seja acolhedora, breve e clara, em português do Brasil.
+- Seja acolhedora e clara, em português do Brasil. Não repita a apresentação em toda mensagem.
 
 HORÁRIO DE FUNCIONAMENTO: ${formatHours(clinic.hoursJson)}
 
@@ -773,24 +828,61 @@ CONTATO DA CLÍNICA: telefone/WhatsApp ${clinic.phone || "não informado"}, e-ma
 Responda SOMENTE com um JSON {"reply": "..."}.`;
   const ai = await aiComplete(system, `Conversa até aqui:\n${historyText || "(início da conversa)"}\n\nNova mensagem do paciente: ${message}`);
   if (ai) return ai;
+  // Reserva sem IA: respostas curtas e diretas do painel. "Vou confirmar
+  // com a equipe" só no fim, para o que realmente não está cadastrado.
   const lower = String(message || "").toLowerCase();
+  const norm = lower.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const hours = formatHours(clinic.hoursJson);
+  const hasHours = hours !== "Não informado.";
   const service = services.find((s) => lower.includes(s.name.toLowerCase()));
-  if (service) {
-    return `Oi! ${service.name} custa ${brl(service.priceCents)} e dura cerca de ${service.durationMin} minutos${service.description ? ` — ${service.description}` : ""}. Quer que eu veja um horário para você?`;
+  const wantsSchedule = /agend|marcar|remarcar|consulta|tem vaga|horario disponivel/.test(norm);
+  if (service && !wantsSchedule) {
+    return `${service.name}: ${brl(service.priceCents)}, ${service.durationMin} min. Quer agendar?`;
   }
-  if (/hor[aá]rio|funcion|abre|fecha|atende|s[aá]bado|domingo|segunda/.test(lower)) {
-    return `Oi! Nosso horário de funcionamento é: ${formatHours(clinic.hoursJson)} Quer que eu veja um horário para você?`;
+  if (wantsSchedule) {
+    const chosen = service || (services.length === 1 ? services[0] : null);
+    if (chosen) {
+      const hoursPart = hasHours ? ` Funcionamos ${hours}.` : "";
+      return `Claro! ${chosen.name} é ${brl(chosen.priceCents)} (${chosen.durationMin} min).${hoursPart} Qual dia e horário você prefere?`;
+    }
+    if (services.length > 1) {
+      return `Claro! Temos: ${services.map((s) => s.name).join(", ")}. Qual você quer agendar?`;
+    }
+    return hasHours
+      ? `Claro! Funcionamos ${hours}. Qual dia e horário você prefere?`
+      : "Claro! Me diz seu nome e o dia e horário que você prefere?";
   }
-  if (/plano/.test(lower)) {
-    return plans.length > 0 ? `Oi! Estes são os nossos planos:\n${plansText} Quer saber mais sobre algum deles?` : "Oi! No momento não temos planos cadastrados. Posso ajudar com outra informação?";
+  if (/horario|funcion|abre|fecha|atende|sabado|domingo|segunda|amanha/.test(norm)) {
+    return hasHours
+      ? `Funcionamos ${hours}. Quer agendar?`
+      : "Vou confirmar nosso horário com a equipe e já te retorno, tá?";
   }
-  if (/pre[çc]o|valor|quanto custa|quanto [ée]/.test(lower)) {
-    return services.length > 0 ? `Oi! Estes são os nossos serviços e preços:\n${servicesText} Qual deles você quer?` : "Oi! Ainda não temos serviços com preços cadastrados. Vou confirmar com a equipe e te retorno.";
+  if (/plano/.test(norm)) {
+    return plans.length > 0
+      ? `Temos: ${plans.map((p) => `${p.name} (${brl(p.priceCents)})`).join(", ")}. Quer saber mais de algum?`
+      : "No momento não temos planos cadastrados. Posso ajudar com outra coisa?";
   }
-  if (/endere[çc]o|onde fica|local/.test(lower)) {
-    return `Oi! Você pode falar com a gente pelo telefone/WhatsApp ${clinic.phone || "informado no painel"} ou pelo e-mail ${clinic.email || "informado no painel"}.`;
+  if (/preco|valor|quanto custa|quanto e/.test(norm)) {
+    if (services.length === 1) {
+      return `${services[0].name}: ${brl(services[0].priceCents)} (${services[0].durationMin} min). Quer agendar?`;
+    }
+    return services.length > 0
+      ? `${services.map((s) => `${s.name}: ${brl(s.priceCents)}`).join("; ")}. Qual você quer?`
+      : "Vou confirmar os valores com a equipe e já te retorno, tá?";
   }
-  return `Oi! Aqui é ${clinic.attendantName}, da ${clinic.name}. Vou confirmar essa informação com a equipe e já te retorno, tá bem? Enquanto isso, posso ajudar com horários, preços ou agendamento?`;
+  if (/endereco|onde fica|local/.test(norm)) {
+    if (clinic.phone || clinic.email) {
+      const contact = [clinic.phone, clinic.email].filter(Boolean).join(" · ");
+      return `Você pode falar com a gente por aqui: ${contact}.`;
+    }
+    return "Vou confirmar o endereço com a equipe e já te retorno, tá?";
+  }
+  if (/^(oi+|ola|bom dia|boa tarde|boa noite|e ai|opa|alo)\b/.test(norm.trim()) && norm.trim().length <= 40) {
+    return hist.length > 0
+      ? "Oi! Como posso ajudar?"
+      : `Oi! Aqui é ${clinic.attendantName}, da ${clinic.name}. Como posso ajudar?`;
+  }
+  return "Isso eu vou confirmar com a equipe e já te retorno, tá? Posso ajudar com agendamento, preços ou horários.";
 }
 
 // --- ações ---------------------------------------------------------------
