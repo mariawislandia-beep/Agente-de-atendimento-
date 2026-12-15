@@ -405,6 +405,8 @@ function ensureReminders(db, clinicId) {
 // projeto; sem ela, responde com as regras do painel (sem inventar nada).
 async function aiComplete(system, user) {
   const key = process.env.AI_GATEWAY_API_KEY;
+  // Diagnóstico (temporário): só sim/não, nunca o valor da chave.
+  console.error("[MS AI diag] AI_GATEWAY_API_KEY presente:", Boolean(key));
   if (key) {
     try {
       const res = await fetch("https://ai-gateway.vercel.sh/v1/chat/completions", {
@@ -433,8 +435,20 @@ async function aiComplete(system, user) {
         } catch {
           if (content.trim()) return content.trim();
         }
+        // Diagnóstico (temporário): gateway respondeu OK mas sem texto útil.
+        console.error("[MS AI diag] AI Gateway HTTP", res.status, "sem texto utilizável na resposta");
+      } else {
+        // Diagnóstico (temporário): registra status e corpo do erro.
+        const errBody = await res.text().catch(() => "");
+        console.error(
+          "[MS AI diag] AI Gateway erro HTTP",
+          res.status,
+          String(errBody).replace(/vck_[A-Za-z0-9_-]+/g, "[chave-redigida]").slice(0, 1000),
+        );
       }
-    } catch {
+    } catch (e) {
+      // Diagnóstico (temporário): registra a exceção (rede/timeout/etc.).
+      console.error("[MS AI diag] AI Gateway exceção:", e && e.message ? e.message : String(e));
       // Cai para a resposta com as regras do painel, sem inventar nada.
     }
   }
