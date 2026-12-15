@@ -1545,25 +1545,6 @@ Actions.testAgent = {
 };
 
 
-// TEMPORÁRIO (teste sintético do webhook): só funciona com a variável
-// MS_TEST_SETUP_KEY definida no servidor; será removido após o teste.
-Actions.__kapsoSyntheticSetup = {
-  async handler(db, args) {
-    const key = process.env.MS_TEST_SETUP_KEY;
-    if (!key || String(args.setupKey || "") !== key) throw err("Ação desconhecida: __kapsoSyntheticSetup.");
-    const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
-    clinic.kapsoApiToken = "token-invalido-teste-sintetico";
-    clinic.kapsoPhoneNumberId = String(args.phoneNumberId || "000000000000000");
-    clinic.kapsoNumberType = "sandbox";
-    clinic.kapsoWebhookId = "sintetico";
-    clinic.kapsoWebhookSecret = String(args.secret || "");
-    clinic.whatsappStatus = "conectado";
-    clinic.whatsappNumber = "+1 569 204 030 95";
-    clinic.whatsappConnectedAt = Date.now();
-    return { ok: true };
-  },
-};
-
 // --- despacho ------------------------------------------------------------
 async function dispatch(action, args) {
   const def = Actions[action];
