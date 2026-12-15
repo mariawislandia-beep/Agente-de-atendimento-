@@ -119,15 +119,15 @@ function defaultLocalInput(): string {
 }
 
 const inputCls =
-  "w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-base text-[var(--text)] outline-none focus:border-[var(--accent)]";
+  "w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-base text-[var(--text)] outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[#7c3aed]/50";
 const labelCls =
   "block text-sm font-semibold text-[var(--text)] mb-1";
 const btnPrimary =
-  "inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 font-bold text-[var(--accent-ink)] transition hover:brightness-110 disabled:opacity-50";
+  "ms-purple-gradient inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 font-bold text-white shadow-[0_12px_28px_-12px_rgba(124,58,237,0.85)] transition hover:brightness-110 disabled:opacity-50";
 const btnGhost =
   "inline-flex items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-semibold text-[var(--text)] transition hover:border-[var(--accent)] disabled:opacity-50";
 const btnDanger =
-  "inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--danger)] px-3 py-2 font-semibold text-white transition hover:brightness-110 disabled:opacity-50";
+  "inline-flex items-center justify-center gap-2 rounded-xl bg-[#b91c1c] px-3 py-2 font-semibold text-white transition hover:brightness-110 disabled:opacity-50";
 
 // Mensagem mostrada quando o servidor da MS não responde — por exemplo na
 // cópia só de vitrine publicada na Vercel, que é estática e não tem o
@@ -171,21 +171,21 @@ function Field({
 
 function StatusBadge({ status }: { status: string }) {
   const map: Record<string, { text: string; cls: string }> = {
-    trial: { text: "Em teste", cls: "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" },
-    ativa: { text: "Ativa", cls: "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200" },
-    bloqueada: { text: "Bloqueada", cls: "bg-red-100 text-red-900 dark:bg-red-900/40 dark:text-red-200" },
-    ativo: { text: "Ativo", cls: "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200" },
-    inativo: { text: "Inativo", cls: "bg-zinc-200 text-zinc-800 dark:bg-zinc-700 dark:text-zinc-100" },
-    agendado: { text: "Agendado", cls: "bg-sky-100 text-sky-900 dark:bg-sky-900/40 dark:text-sky-200" },
-    confirmado: { text: "Confirmado", cls: "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200" },
-    concluido: { text: "Concluído", cls: "bg-zinc-200 text-zinc-800 dark:bg-zinc-700 dark:text-zinc-100" },
-    cancelado: { text: "Cancelado", cls: "bg-red-100 text-red-900 dark:bg-red-900/40 dark:text-red-200" },
-    faltou: { text: "Faltou", cls: "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" },
-    pendente: { text: "Pendente", cls: "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" },
-    enviado: { text: "Enviado", cls: "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200" },
-    respondido: { text: "Respondido", cls: "bg-sky-100 text-sky-900 dark:bg-sky-900/40 dark:text-sky-200" },
+    trial: { text: "Em teste", cls: "bg-amber-950/70 text-amber-200 ring-1 ring-amber-500/40" },
+    ativa: { text: "Ativa", cls: "bg-[#2a1656] text-[#e9ddff] ring-1 ring-[#7c3aed]/60" },
+    bloqueada: { text: "Bloqueada", cls: "bg-red-950/60 text-red-200 ring-1 ring-red-500/40" },
+    ativo: { text: "Ativo", cls: "bg-[#2a1656] text-[#e9ddff] ring-1 ring-[#7c3aed]/60" },
+    inativo: { text: "Inativo", cls: "bg-[#211a33] text-[#d8cdef] ring-1 ring-[#45356e]" },
+    agendado: { text: "Agendado", cls: "bg-[#241547] text-[#d3b8ff] ring-1 ring-[#7c3aed]/50" },
+    confirmado: { text: "Confirmado", cls: "bg-[#2a1656] text-[#e9ddff] ring-1 ring-[#7c3aed]/60" },
+    concluido: { text: "Concluído", cls: "bg-[#211a33] text-[#d8cdef] ring-1 ring-[#45356e]" },
+    cancelado: { text: "Cancelado", cls: "bg-red-950/60 text-red-200 ring-1 ring-red-500/40" },
+    faltou: { text: "Faltou", cls: "bg-amber-950/70 text-amber-200 ring-1 ring-amber-500/40" },
+    pendente: { text: "Pendente", cls: "bg-amber-950/70 text-amber-200 ring-1 ring-amber-500/40" },
+    enviado: { text: "Enviado", cls: "bg-[#2a1656] text-[#e9ddff] ring-1 ring-[#7c3aed]/60" },
+    respondido: { text: "Respondido", cls: "bg-[#241547] text-[#d3b8ff] ring-1 ring-[#7c3aed]/50" },
   };
-  const item = map[status] ?? { text: status, cls: "bg-zinc-200 text-zinc-800" };
+  const item = map[status] ?? { text: status, cls: "bg-[#211a33] text-[#d8cdef] ring-1 ring-[#45356e]" };
   return (
     <span className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-bold ${item.cls}`}>
       {item.text}
@@ -237,15 +237,15 @@ function ChatPreview() {
   }, [step]);
   return (
     <div className="ms-scene w-full max-w-sm">
-    <div className="ms-card-3d relative w-full rounded-3xl border border-white/30 bg-white/95 p-4 dark:bg-[#0d2a1f]/95">
-      <div className="ms-chip-3d absolute -top-4 right-3 z-10 flex items-center gap-1.5 rounded-full bg-[#b8e62e] px-3 py-1.5 text-xs font-bold text-[#052e22] shadow-lg" aria-hidden>
+    <div className="ms-card-3d relative w-full rounded-3xl border border-[#7c3aed]/40 bg-[#120f1d]/95 p-4">
+      <div className="ms-chip-3d absolute -top-4 right-3 z-10 flex items-center gap-1.5 ms-purple-gradient rounded-full px-3 py-1.5 text-xs font-bold text-white shadow-lg" aria-hidden>
         <BellRing size={13} aria-hidden /> Lembrete 1h antes
       </div>
-      <div className="ms-chip-3d ms-chip-3d-2 absolute -bottom-4 left-3 z-10 flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-bold text-[#064e3b] shadow-lg ring-1 ring-black/5" aria-hidden>
+      <div className="ms-chip-3d ms-chip-3d-2 absolute -bottom-4 left-3 z-10 flex items-center gap-1.5 rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-xs font-bold text-[#e9ddff] shadow-lg ring-1 ring-[#7c3aed]/50" aria-hidden>
         <Check size={13} aria-hidden /> Consulta agendada
       </div>
       <div className="ms-layer-3d mb-3 flex items-center gap-3 border-b border-[var(--border)] pb-3">
-        <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+        <span className="flex h-10 w-10 items-center justify-center rounded-full ms-purple-gradient text-white">
           <Bot size={20} aria-hidden />
         </span>
         <div>
@@ -261,8 +261,8 @@ function ChatPreview() {
             key={i}
             className={`ms-rise max-w-[85%] rounded-2xl px-3 py-2 text-sm leading-snug ${
               m.from === "patient"
-                ? "ml-auto bg-[#dcf8c6] text-zinc-900 dark:bg-emerald-800 dark:text-emerald-50"
-                : "bg-zinc-100 text-zinc-900 dark:bg-white/10 dark:text-zinc-50"
+                ? "ml-auto bg-[#3b1470] text-[#f3eaff] ring-1 ring-[#7c3aed]/50"
+                : "bg-[#211a33] text-[#f8f4ff] ring-1 ring-[#3d2d68]"
             }`}
           >
             {m.text}
@@ -288,12 +288,12 @@ function SalesPage({
     <div>
       {/* HERO */}
       <section className="relative overflow-hidden bg-[var(--accent-deep)] text-white">
-        <div className="ms-orb ms-orb-a left-[-60px] top-[-40px] h-64 w-64 bg-[#0aa06e] opacity-50" aria-hidden />
-        <div className="ms-orb ms-orb-b bottom-[-80px] right-[6%] h-72 w-72 bg-[#b8e62e] opacity-25" aria-hidden />
-        <div className="ms-orb ms-orb-a bottom-[10%] left-[38%] h-40 w-40 bg-white opacity-10" aria-hidden />
+        <div className="ms-orb ms-orb-a left-[-60px] top-[-40px] h-64 w-64 bg-[#7c3aed] opacity-50" aria-hidden />
+        <div className="ms-orb ms-orb-b bottom-[-80px] right-[6%] h-72 w-72 bg-[#5b21b6] opacity-35" aria-hidden />
+        <div className="ms-orb ms-orb-a bottom-[10%] left-[38%] h-40 w-40 bg-[#d3b8ff] opacity-10" aria-hidden />
         <div className="relative mx-auto grid max-w-6xl gap-10 px-4 pb-16 pt-12 md:grid-cols-2 md:items-center md:pt-16">
           <div>
-            <p className="font-display text-sm font-bold uppercase tracking-[0.2em] text-[#b8e62e]">
+            <p className="font-display text-sm font-bold uppercase tracking-[0.2em] text-[#c4a3ff]">
               Atendimento automático para clínicas
             </p>
             <h1 className="font-display mt-4 text-[1.85rem] font-extrabold leading-[1.14] min-[420px]:text-4xl md:text-5xl md:leading-[1.08]">
@@ -301,7 +301,7 @@ function SalesPage({
               <span className="ms-h24 whitespace-nowrap">24 horas</span>, sem você
               precisar responder ninguém.
             </h1>
-            <p className="mt-5 max-w-md text-lg text-emerald-50/90">
+            <p className="mt-5 max-w-md text-lg text-[#e9ddff]/90">
               O agente conhece sua clínica pelo site oficial e pelo seu painel:
               horários, preços, serviços e planos. Ele agenda, lembra o
               paciente da consulta e chama de volta quem sumiu — sempre com as
@@ -310,21 +310,21 @@ function SalesPage({
             <div className="mt-7 flex flex-wrap items-end gap-5">
               <div>
                 <p className="font-display text-4xl font-extrabold">
-                  R$ 75<span className="text-lg font-bold text-emerald-100">/mês</span>
+                  <span className="ms-price-text">R$ 75</span><span className="text-lg font-bold text-[#c4a3ff]">/mês</span>
                 </p>
-                <p className="text-sm text-emerald-100/80">por clínica</p>
+                <p className="text-sm text-[#cbbde6]">por clínica</p>
               </div>
               <button
                 type="button"
                 onClick={onSignup}
-                className="inline-flex items-center gap-2 rounded-2xl bg-[#b8e62e] px-6 py-3.5 font-display text-base font-bold text-[#052e22] transition hover:brightness-110"
+                className="inline-flex items-center gap-2 ms-purple-gradient rounded-2xl px-6 py-3.5 font-display text-base font-bold text-white shadow-[0_14px_30px_-10px_rgba(124,58,237,0.8)] transition hover:brightness-110"
               >
                 Começar agora <ArrowRight size={18} aria-hidden />
               </button>
               <button
                 type="button"
                 onClick={onLogin}
-                className="inline-flex items-center gap-2 rounded-2xl border border-white/40 px-6 py-3.5 font-display text-base font-bold text-white transition hover:bg-white/10"
+                className="inline-flex items-center gap-2 rounded-2xl border border-[#a678f5]/60 px-6 py-3.5 font-display text-base font-bold text-white transition hover:bg-[#7c3aed]/20"
               >
                 Entrar
               </button>
@@ -390,7 +390,7 @@ function SalesPage({
                 "Teste o agente antes: converse com ele como se fosse um paciente",
               ].map((t) => (
                 <li key={t} className="flex gap-3">
-                  <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+                  <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full ms-purple-gradient text-white">
                     <Check size={14} aria-hidden />
                   </span>
                   <span>{t}</span>
@@ -421,23 +421,23 @@ function SalesPage({
 
       {/* COMEÇAR — cartão de preço 3D: vai para login / cadastro */}
       <section id="comecar" className="relative overflow-hidden py-16">
-        <div className="ms-orb ms-orb-b left-[8%] top-[6%] h-52 w-52 bg-[#0aa06e] opacity-20" aria-hidden />
-        <div className="ms-orb ms-orb-a bottom-[4%] right-[10%] h-56 w-56 bg-[#b8e62e] opacity-15" aria-hidden />
+        <div className="ms-orb ms-orb-b left-[8%] top-[6%] h-52 w-52 bg-[#7c3aed] opacity-25" aria-hidden />
+        <div className="ms-orb ms-orb-a bottom-[4%] right-[10%] h-56 w-56 bg-[#5b21b6] opacity-25" aria-hidden />
         <div className="ms-scene relative mx-auto max-w-xl px-4">
-          <div className="ms-card-3d relative overflow-hidden rounded-[2rem] border border-white/25 bg-[var(--accent-deep)] p-7 text-center text-white sm:p-9">
-            <div className="ms-orb ms-orb-a right-[-40px] top-[-50px] h-44 w-44 bg-[#b8e62e] opacity-25" aria-hidden />
+          <div className="ms-card-3d relative overflow-hidden rounded-[2rem] border border-[#7c3aed]/40 bg-[var(--accent-deep)] p-7 text-center text-white sm:p-9">
+            <div className="ms-orb ms-orb-a right-[-40px] top-[-50px] h-44 w-44 bg-[#5b21b6] opacity-35" aria-hidden />
             <div className="relative">
               <h2 className="font-display text-2xl font-bold md:text-3xl">
                 Pronto para começar?
               </h2>
-              <p className="mx-auto mt-2 max-w-sm text-emerald-50/85">
+              <p className="mx-auto mt-2 max-w-sm text-[#e9ddff]/85">
                 Crie a conta da sua clínica em menos de um minuto — ou entre se você já tem conta.
               </p>
               <p className="font-display mt-6 text-5xl font-extrabold">
-                R$ 75<span className="text-xl font-bold text-emerald-100">/mês</span>
+                <span className="ms-price-text">R$ 75</span><span className="text-xl font-bold text-[#c4a3ff]">/mês</span>
               </p>
-              <p className="text-sm text-emerald-100/80">por clínica · cancele quando quiser</p>
-              <ul className="mx-auto mt-6 max-w-sm space-y-2.5 text-left text-emerald-50/95">
+              <p className="text-sm text-[#cbbde6]">por clínica · cancele quando quiser</p>
+              <ul className="mx-auto mt-6 max-w-sm space-y-2.5 text-left text-[#e9ddff]/95">
                 {[
                   "Atendimento automático no WhatsApp, 24 horas",
                   "Lembretes 1 dia e 1 hora antes de cada consulta",
@@ -445,7 +445,7 @@ function SalesPage({
                   "Painel completo da clínica, com as suas regras",
                 ].map((t) => (
                   <li key={t} className="flex gap-2.5">
-                    <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#b8e62e] text-[#052e22]">
+                    <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center ms-purple-gradient rounded-full text-white">
                       <Check size={12} aria-hidden />
                     </span>
                     <span>{t}</span>
@@ -456,14 +456,14 @@ function SalesPage({
                 <button
                   type="button"
                   onClick={onSignup}
-                  className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#b8e62e] px-6 py-3 font-display text-base font-bold text-[#052e22] shadow-[0_14px_30px_-10px_rgba(184,230,46,0.7)] transition hover:brightness-110"
+                  className="inline-flex items-center justify-center gap-2 ms-purple-gradient rounded-2xl px-6 py-3 font-display text-base font-bold text-white shadow-[0_14px_30px_-10px_rgba(124,58,237,0.8)] transition hover:brightness-110"
                 >
                   Criar conta <ArrowRight size={18} aria-hidden />
                 </button>
                 <button
                   type="button"
                   onClick={onLogin}
-                  className="inline-flex items-center justify-center gap-2 rounded-2xl border border-white/40 px-6 py-3 font-display text-base font-bold text-white transition hover:bg-white/10"
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl border border-[#a678f5]/60 px-6 py-3 font-display text-base font-bold text-white transition hover:bg-[#7c3aed]/20"
                 >
                   Já tenho conta — Entrar
                 </button>
@@ -561,7 +561,7 @@ function AuthPage({
   return (
     <main className="mx-auto w-full max-w-md px-4 py-10 md:py-14">
       <div className="text-center">
-        <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent)] font-display text-lg font-extrabold text-white">MS</span>
+        <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl ms-purple-gradient font-display text-lg font-extrabold text-white">MS</span>
         <h1 className="font-display mt-4 text-2xl font-extrabold text-[var(--text)]">
           {tab === "entrar" ? "Entrar na sua conta" : "Criar sua conta"}
         </h1>
@@ -572,10 +572,10 @@ function AuthPage({
 
       {/* Abas Entrar / Criar conta */}
       <div className="mt-6 grid grid-cols-2 rounded-2xl bg-[var(--surface-2)] p-1" role="tablist" aria-label="Entrar ou criar conta">
-        <button type="button" role="tab" aria-selected={tab === "entrar"} onClick={() => switchTab("entrar")} className={`rounded-xl px-4 py-2.5 font-display text-sm font-bold transition ${tab === "entrar" ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--dim)]"}`}>
+        <button type="button" role="tab" aria-selected={tab === "entrar"} onClick={() => switchTab("entrar")} className={`rounded-xl px-4 py-2.5 font-display text-sm font-bold transition ${tab === "entrar" ? "ms-purple-gradient text-white shadow-sm" : "text-[var(--dim)]"}`}>
           Entrar
         </button>
-        <button type="button" role="tab" aria-selected={tab === "cadastro"} onClick={() => switchTab("cadastro")} className={`rounded-xl px-4 py-2.5 font-display text-sm font-bold transition ${tab === "cadastro" ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--dim)]"}`}>
+        <button type="button" role="tab" aria-selected={tab === "cadastro"} onClick={() => switchTab("cadastro")} className={`rounded-xl px-4 py-2.5 font-display text-sm font-bold transition ${tab === "cadastro" ? "ms-purple-gradient text-white shadow-sm" : "text-[var(--dim)]"}`}>
           Criar conta
         </button>
       </div>
@@ -595,7 +595,7 @@ function AuthPage({
                 </button>
               </div>
             </div>
-            {loginError && <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-[var(--danger)] dark:bg-red-950/40">{loginError}</p>}
+            {loginError && <p role="alert" className="rounded-xl bg-red-950/50 px-3 py-2 text-sm font-semibold text-[var(--danger)] ring-1 ring-red-500/30">{loginError}</p>}
             <button type="submit" disabled={loginMut.isPending} className={`${btnPrimary} w-full py-3 text-base`}>
               {loginMut.isPending ? "Entrando…" : "Entrar"} <ArrowRight size={18} aria-hidden />
             </button>
@@ -630,7 +630,7 @@ function AuthPage({
             <Field label="Confirmar senha *">
               <input type="password" className={inputCls} value={regConfirm} onChange={(e) => setRegConfirm(e.target.value)} placeholder="Digite a senha de novo" autoComplete="new-password" aria-label="Confirmar senha" />
             </Field>
-            {regError && <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-[var(--danger)] dark:bg-red-950/40">{regError}</p>}
+            {regError && <p role="alert" className="rounded-xl bg-red-950/50 px-3 py-2 text-sm font-semibold text-[var(--danger)] ring-1 ring-red-500/30">{regError}</p>}
             <button type="submit" disabled={registerMut.isPending} className={`${btnPrimary} w-full py-3 text-base`}>
               {registerMut.isPending ? "Criando conta…" : "Criar minha conta"} <ArrowRight size={18} aria-hidden />
             </button>
@@ -687,7 +687,7 @@ function BillingForm({
       <label className="flex min-h-9 cursor-pointer items-center gap-3 font-semibold text-[var(--text)]">
         <input
           type="checkbox"
-          className="h-5 w-5 accent-[#0aa06e]"
+          className="h-5 w-5 accent-[#7c3aed]"
           checked={lifetime}
           onChange={(e) => setLifetime(e.target.checked)}
         />
@@ -840,7 +840,7 @@ function SuperAdmin({
             aria-pressed={filter === b.key}
             className={`rounded-full px-4 py-2 font-bold ${
               filter === b.key
-                ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                ? "ms-purple-gradient text-[var(--accent-ink)]"
                 : "border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
             }`}
           >
@@ -889,8 +889,8 @@ function SuperAdmin({
                 <span
                   className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-bold ${
                     c.whatsappConnected
-                      ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200"
-                      : "bg-zinc-200 text-zinc-800 dark:bg-zinc-700 dark:text-zinc-100"
+                      ? "bg-[#2a1656] text-[#e9ddff] ring-1 ring-[#7c3aed]/60"
+                      : "bg-[#211a33] text-[#d8cdef] ring-1 ring-[#45356e]"
                   }`}
                 >
                   <MessageCircle size={12} aria-hidden />
@@ -1097,7 +1097,7 @@ function Overview({
       {!whatsappConnected ? (
         <section className="mb-5 rounded-3xl border-2 border-dashed border-[var(--accent)] bg-[var(--surface)] p-5">
           <div className="flex flex-wrap items-start gap-4">
-            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[var(--accent)] text-white">
+            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ms-purple-gradient text-white">
               <MessageCircle size={24} aria-hidden />
             </span>
             <div className="min-w-56 flex-1">
@@ -1118,7 +1118,7 @@ function Overview({
         </section>
       ) : (
         <section className="mb-5 flex flex-wrap items-center gap-3 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--accent)]">
-          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+          <span className="flex h-10 w-10 items-center justify-center rounded-full ms-purple-gradient text-white">
             <MessageCircle size={20} aria-hidden />
           </span>
           <div className="min-w-48 flex-1">
@@ -1184,7 +1184,7 @@ function Overview({
             onClick={() => go(c.tab)}
             className={`rounded-3xl p-4 text-left shadow-sm ring-1 transition hover:ring-[var(--accent)] ${
               c.alert
-                ? "bg-amber-50 ring-amber-300 dark:bg-amber-950/30 dark:ring-amber-700"
+                ? "bg-amber-950/40 ring-amber-500/50"
                 : "bg-[var(--surface)] ring-[var(--border)]"
             }`}
           >
@@ -1653,7 +1653,7 @@ function ServiceForm({
         </Field>
       </div>
       <label className="mt-3 flex min-h-9 cursor-pointer items-center gap-3 font-semibold text-[var(--text)]">
-        <input type="checkbox" className="h-5 w-5 accent-[#0aa06e]" checked={active} onChange={(e) => setActive(e.target.checked)} />
+        <input type="checkbox" className="h-5 w-5 accent-[#7c3aed]" checked={active} onChange={(e) => setActive(e.target.checked)} />
         Serviço ativo — o agente pode oferecer e informar o preço
       </label>
       {error && <p role="alert" className="mt-2 text-sm font-semibold text-[var(--danger)]">{error}</p>}
@@ -1722,7 +1722,7 @@ function PlanForm({
         </div>
       </div>
       <label className="mt-3 flex min-h-9 cursor-pointer items-center gap-3 font-semibold text-[var(--text)]">
-        <input type="checkbox" className="h-5 w-5 accent-[#0aa06e]" checked={active} onChange={(e) => setActive(e.target.checked)} />
+        <input type="checkbox" className="h-5 w-5 accent-[#7c3aed]" checked={active} onChange={(e) => setActive(e.target.checked)} />
         Plano ativo — o agente pode oferecer aos pacientes
       </label>
       {error && <p role="alert" className="mt-2 text-sm font-semibold text-[var(--danger)]">{error}</p>}
@@ -2205,7 +2205,7 @@ function AgentTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
       </p>
       <div className="mt-4 overflow-hidden rounded-3xl bg-[var(--surface)] ring-1 ring-[var(--border)]">
         <div className="flex items-center gap-3 border-b border-[var(--border)] px-4 py-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+          <span className="flex h-10 w-10 items-center justify-center rounded-full ms-purple-gradient text-white">
             <Bot size={20} aria-hidden />
           </span>
           <div>
@@ -2235,7 +2235,7 @@ function AgentTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
               key={i}
               className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm leading-snug ${
                 m.role === "patient"
-                  ? "ml-auto bg-[#dcf8c6] text-zinc-900 dark:bg-emerald-800 dark:text-emerald-50"
+                  ? "ml-auto bg-[#3b1470] text-[#f3eaff] ring-1 ring-[#7c3aed]/50"
                   : "bg-[var(--surface-2)] text-[var(--text)]"
               }`}
             >
@@ -2409,9 +2409,9 @@ function KapsoEmbed({ clinicId, connected }: { clinicId: number; connected: bool
       </div>
 
       {started ? (
-        <div className={`relative w-full bg-white ${expanded ? "h-[82vh]" : "h-[560px]"}`}>
+        <div className={`relative w-full bg-[#0d0a18] ${expanded ? "h-[82vh]" : "h-[560px]"}`}>
           {!loaded && (
-            <p className="absolute inset-x-0 top-4 z-10 text-center text-sm font-semibold text-zinc-600">
+            <p className="absolute inset-x-0 top-4 z-10 text-center text-sm font-semibold text-[#cbbde6]">
               Abrindo a Kapso…
             </p>
           )}
@@ -2482,7 +2482,7 @@ function KapsoEmbed({ clinicId, connected }: { clinicId: number; connected: bool
             aria-label="Progresso da configuração na Kapso"
           >
             <div
-              className="h-full rounded-full bg-[var(--accent)] transition-all"
+              className="h-full rounded-full ms-purple-gradient transition-all"
               style={{ width: `${(doneCount / KAPSO_STEPS.length) * 100}%` }}
             />
           </div>
@@ -2492,7 +2492,7 @@ function KapsoEmbed({ clinicId, connected }: { clinicId: number; connected: bool
                 <label className="flex min-h-9 cursor-pointer items-center gap-3 rounded-xl px-2 py-1 font-semibold text-[var(--text)] hover:bg-[var(--surface-2)]">
                   <input
                     type="checkbox"
-                    className="h-5 w-5 shrink-0 accent-[#0aa06e]"
+                    className="h-5 w-5 shrink-0 accent-[#7c3aed]"
                     checked={steps[i] ?? false}
                     onChange={() => toggleStep(i)}
                   />
@@ -2560,7 +2560,7 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
     <div className="mx-auto max-w-3xl space-y-5">
       <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
         <div className="flex flex-wrap items-start gap-4">
-          <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[var(--accent)] text-white">
+          <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ms-purple-gradient text-white">
             <MessageCircle size={24} aria-hidden />
           </span>
           <div className="min-w-56 flex-1">
@@ -2575,11 +2575,11 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
           <span
             className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-sm font-bold ${
               connected
-                ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200"
-                : "bg-zinc-200 text-zinc-800 dark:bg-zinc-700 dark:text-zinc-100"
+                ? "bg-[#2a1656] text-[#e9ddff] ring-1 ring-[#7c3aed]/60"
+                : "bg-[#211a33] text-[#d8cdef] ring-1 ring-[#45356e]"
             }`}
           >
-            <span className={`h-2 w-2 rounded-full ${connected ? "bg-emerald-600" : "bg-zinc-500"}`} aria-hidden />
+            <span className={`h-2 w-2 rounded-full ${connected ? "bg-[#a678f5] shadow-[0_0_10px_rgba(167,120,245,0.9)]" : "bg-[#6b5b8f]"}`} aria-hidden />
             {connected ? "Conectado" : "Não conectado"}
           </span>
         </div>
@@ -2657,7 +2657,7 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
             <h4 className="font-display text-lg font-bold text-[var(--text)]">Passo a passo — leva poucos minutos</h4>
             <ol className="mt-4 space-y-4">
               <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] font-extrabold text-white">1</span>
+                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">1</span>
                 <div className="flex-1">
                   <p className="font-bold text-[var(--text)]">Crie a sua conta exclusiva na Kapso</p>
                   <p className="mt-0.5 text-[var(--dim)]">
@@ -2679,7 +2679,7 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
                 </div>
               </li>
               <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] font-extrabold text-white">2</span>
+                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">2</span>
                 <div>
                   <p className="font-bold text-[var(--text)]">Conecte o seu número de WhatsApp lá na Kapso</p>
                   <p className="mt-0.5 text-[var(--dim)]">
@@ -2690,7 +2690,7 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
                 </div>
               </li>
               <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] font-extrabold text-white">3</span>
+                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">3</span>
                 <div>
                   <p className="font-bold text-[var(--text)]">Crie a chave de API e copie o token</p>
                   <p className="mt-0.5 text-[var(--dim)]">
@@ -2700,7 +2700,7 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
                 </div>
               </li>
               <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] font-extrabold text-white">4</span>
+                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">4</span>
                 <div>
                   <p className="font-bold text-[var(--text)]">Cole o token aqui embaixo para conectar</p>
                   <p className="mt-0.5 text-[var(--dim)]">
@@ -2778,7 +2778,7 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
                 </p>
               </div>
             </div>
-            {error && <p role="alert" className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-[var(--danger)] dark:bg-red-950/40">{error}</p>}
+            {error && <p role="alert" className="mt-3 rounded-xl bg-red-950/50 px-3 py-2 text-sm font-semibold text-[var(--danger)] ring-1 ring-red-500/30">{error}</p>}
             <div className="mt-4 flex flex-wrap gap-2">
               <button type="submit" className={btnPrimary} disabled={connect.isPending}>
                 <MessageCircle size={17} aria-hidden />
@@ -2800,7 +2800,7 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
         </p>
       )}
       {error && !showForm && (
-        <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-[var(--danger)] dark:bg-red-950/40">{error}</p>
+        <p role="alert" className="rounded-xl bg-red-950/50 px-3 py-2 text-sm font-semibold text-[var(--danger)] ring-1 ring-red-500/30">{error}</p>
       )}
     </div>
   );
@@ -2997,7 +2997,7 @@ function SettingsTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
               <label className="flex min-h-9 cursor-pointer items-center gap-2 font-semibold text-[var(--text)]">
                 <input
                   type="checkbox"
-                  className="h-5 w-5 accent-[#0aa06e]"
+                  className="h-5 w-5 accent-[#7c3aed]"
                   checked={h.closed}
                   onChange={(e) => setHour(i, { closed: e.target.checked })}
                 />
@@ -3355,7 +3355,7 @@ function ClinicPanel({
                     onClick={() => go(item.key)}
                     className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left font-bold transition ${
                       active
-                        ? "bg-[var(--accent)] text-[var(--accent-ink)] shadow-[0_10px_24px_-12px_rgba(10,160,110,0.7)]"
+                        ? "ms-purple-gradient text-[var(--accent-ink)] shadow-[0_10px_24px_-12px_rgba(124,58,237,0.85)]"
                         : "text-[var(--text)] hover:bg-[var(--surface-2)]"
                     }`}
                   >
@@ -3371,7 +3371,7 @@ function ClinicPanel({
                     {item.badge ? (
                       <span
                         className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-bold ${
-                          active ? "bg-white/25 text-white" : "bg-[var(--danger)] text-white"
+                          active ? "bg-black/25 text-white" : "bg-[#b91c1c] text-white"
                         }`}
                       >
                         {item.badge}
@@ -3420,8 +3420,8 @@ function ClinicPanel({
               onClick={() => setTab("whatsapp")}
               className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-sm font-bold ${
                 data.clinic.whatsappConnected
-                  ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200"
-                  : "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200"
+                  ? "bg-[#2a1656] text-[#e9ddff] ring-1 ring-[#7c3aed]/60"
+                  : "bg-amber-950/70 text-amber-200 ring-1 ring-amber-500/40"
               }`}
               aria-label={
                 data.clinic.whatsappConnected
@@ -3651,7 +3651,7 @@ export function App() {
     setView({ kind: "auth", tab: "entrar" });
   };
   return (
-    <div className="min-h-screen bg-[var(--bg)] font-[family-name:var(--font-body)]">
+    <div className="ms-app-bg min-h-screen font-[family-name:var(--font-body)] text-[var(--text)]">
       <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--surface)]/90 pt-safe backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-nowrap items-center gap-1.5 px-3 py-3 sm:gap-2 sm:px-4">
           <button
@@ -3660,7 +3660,7 @@ export function App() {
             className="font-display flex shrink-0 items-center gap-2 text-xl font-extrabold text-[var(--text)]"
             aria-label="MS — ir para a página de vendas"
           >
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)] font-display text-sm font-extrabold text-white shadow-[0_8px_20px_-8px_rgba(10,160,110,0.7)] sm:h-9 sm:w-9 sm:text-base">
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl ms-purple-gradient font-display text-sm font-extrabold text-white shadow-[0_8px_20px_-8px_rgba(124,58,237,0.85)] sm:h-9 sm:w-9 sm:text-base">
               MS
             </span>
             <span className="hidden sm:inline">Atendimento p/ clínicas</span>
@@ -3675,7 +3675,7 @@ export function App() {
                 aria-pressed={view.kind === "auth"}
                 className={`ms-float-btn ms-float-btn-2 inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-bold ring-1 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:gap-2 sm:px-4 sm:py-2 sm:text-base ${
                   view.kind === "auth"
-                    ? "bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] text-white ring-white/40"
+                    ? "ms-purple-gradient text-white ring-[#a678f5]/50"
                     : "bg-[var(--surface)]/70 text-[var(--text)] ring-[var(--border)] backdrop-blur"
                 }`}
               >
@@ -3684,7 +3684,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setView({ kind: "auth", tab: "cadastro" })}
-                className="ms-float-btn ms-float-btn-3 whitespace-nowrap rounded-full bg-gradient-to-r from-[#0aa06e] to-[#2bc98c] px-2.5 py-1.5 text-xs font-bold text-white ring-1 ring-white/40 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:px-4 sm:py-2 sm:text-base"
+                className="ms-float-btn ms-float-btn-3 whitespace-nowrap rounded-full ms-purple-gradient px-2.5 py-1.5 text-xs font-bold text-white ring-1 ring-[#a678f5]/50 transition hover:-translate-y-0.5 min-[420px]:px-3 min-[420px]:text-[13px] sm:px-4 sm:py-2 sm:text-base"
               >
                 Criar conta
               </button>
