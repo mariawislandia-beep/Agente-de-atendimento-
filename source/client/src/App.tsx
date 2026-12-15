@@ -3650,6 +3650,29 @@ function clearStoredSession(): void {
   }
 }
 
+// Links diretos: só a ABERTURA inicial lê o caminho da URL.
+// /cadastro abre a tela de criar conta, /entrar abre o login e /admin
+// abre o painel das donas (se a dona já estiver logada neste aparelho)
+// ou o login — depois de entrar como dona, cai no painel das donas.
+// A raiz e qualquer outro caminho mantêm o comportamento de sempre:
+// sessão salva restaurada ou página de vendas. Navegar dentro do app
+// continua por estado, sem trocar a URL.
+function viewFromPath(session: StoredSession | null): View | null {
+  try {
+    const path = window.location.pathname.replace(/\/+$/, "") || "/";
+    if (path === "/cadastro") return { kind: "auth", tab: "cadastro" };
+    if (path === "/entrar") return { kind: "auth", tab: "entrar" };
+    if (path === "/admin") {
+      return session?.adminToken
+        ? { kind: "admin" }
+        : { kind: "auth", tab: "entrar" };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   // Restaura a sessão salva ANTES da primeira pintura: quem já entrou
   // reabre direto no painel onde estava, sem passar pelo login.
@@ -3657,7 +3680,9 @@ export function App() {
     loadStoredSession(),
   );
   const [view, setView] = useState<View>(
-    () => initialSession?.view ?? { kind: "vendas" },
+    () =>
+      viewFromPath(initialSession) ??
+      initialSession?.view ?? { kind: "vendas" },
   );
   const [adminName, setAdminName] = useState<string>(
     () => initialSession?.adminName ?? "",
