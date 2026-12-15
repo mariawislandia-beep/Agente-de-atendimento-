@@ -24,7 +24,10 @@
 // Para testes locais: defina MS_DB_FILE=/caminho/ms-db.json e o banco
 // passa a ser esse arquivo local, sem tocar no Blob de produção.
 
+const crypto = require("node:crypto");
+
 const BLOB_API = "https://blob.vercel-storage.com";
+const DEFAULT_MONTHLY_PRICE_CENTS = 49990;
 const DB_PATHNAME = "ms-db.json";
 
 const TABLE_NAMES = [
@@ -40,7 +43,19 @@ const TABLE_NAMES = [
 ];
 
 function emptyDb() {
-  const db = { version: 1, seq: {}, updatedAt: Date.now() };
+  const db = {
+    version: 1,
+    seq: {},
+    updatedAt: Date.now(),
+    // Configurações da plataforma MS (não são de uma clínica): valor
+    // mensal padrão e a chave da conta Kapso da Maria. A chave fica só
+    // neste documento privado do backend; nenhuma ação a devolve inteira.
+    settings: {
+      monthlyPriceCents: DEFAULT_MONTHLY_PRICE_CENTS,
+      kapsoApiToken: "",
+      kapsoTokenUpdatedAt: null,
+    },
+  };
   for (const t of TABLE_NAMES) {
     db[t] = [];
     db.seq[t] = 1;
@@ -72,6 +87,55 @@ function normalizeDb(raw) {
     for (const t of TABLE_NAMES) {
       const n = Number(raw.seq[t]);
       if (Number.isFinite(n) && n > 0) db.seq[t] = Math.floor(n);
+    }
+  }
+  if (raw.settings && typeof raw.settings === "object") {
+    const price = Number(raw.settings.monthlyPriceCents);
+    if (Number.isInteger(price) && price >= 0 && price <= 100000000) {
+      db.settings.monthlyPriceCents = price;
+    }
+    if (typeof raw.settings.kapsoApiToken === "string") {
+      db.settings.kapsoApiToken = raw.settings.kapsoApiToken.trim();
+    }
+    const updatedAt = Number(raw.settings.kapsoTokenUpdatedAt);
+    db.settings.kapsoTokenUpdatedAt =
+      Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : null;
+  }
+  // Migração do modelo antigo (token por clínica) para a conta Kapso
+  // única da Maria: promove o token da clínica de teste conectada (ou da
+  // primeira clínica conectada) a token da plataforma, sem expor o valor
+  // e sem tocar em número, webhook ou segredo já registrados. Tokens
+  // antigos iguais ao promovido saem das clínicas; um token antigo
+  // diferente é mantido só como reserva interna para não derrubar uma
+  // conexão existente antes de a dona trocar a chave da plataforma.
+  if (!db.settings.kapsoApiToken) {
+    const candidates = db.clinics
+      .filter(
+        (c) =>
+          c.whatsappStatus === "conectado" &&
+          typeof c.kapsoApiToken === "string" &&
+          c.kapsoApiToken.trim(),
+      )
+      .sort((a, b) => {
+        if (a.id === 11) return -1;
+        if (b.id === 11) return 1;
+        return (a.whatsappConnectedAt || 0) - (b.whatsappConnectedAt || 0);
+      });
+    const migrated = candidates[0];
+    if (migrated) {
+      db.settings.kapsoApiToken = migrated.kapsoApiToken.trim();
+      db.settings.kapsoTokenUpdatedAt =
+        migrated.whatsappConnectedAt || Date.now();
+    }
+  }
+  if (db.settings.kapsoApiToken) {
+    for (const clinic of db.clinics) {
+      if (
+        typeof clinic.kapsoApiToken === "string" &&
+        clinic.kapsoApiToken.trim() === db.settings.kapsoApiToken
+      ) {
+        clinic.kapsoApiToken = "";
+      }
     }
   }
   // Garante que os dois donos existam mesmo num banco antigo.
@@ -282,6 +346,49 @@ async function verifyPassword(password, stored) {
   return diff === 0;
 }
 
+// Sessão curta das donas para as ações sensíveis da plataforma (chave
+// Kapso, valor mensal e vínculo de números). O login devolve um token
+// assinado com HMAC usando o hash da senha da dona como chave: trocar a
+// senha invalida sessões antigas. Nenhuma senha é gravada no aparelho.
+function ownerSessionSignature(owner, payload) {
+  return crypto
+    .createHmac("sha256", `${owner.passwordHash}|${owner.email || ""}`)
+    .update(payload)
+    .digest("base64url");
+}
+function issueOwnerSession(owner) {
+  const payload = Buffer.from(
+    JSON.stringify({ ownerId: owner.id, exp: Date.now() + 12 * 60 * 60 * 1000 }),
+    "utf8",
+  ).toString("base64url");
+  return `${payload}.${ownerSessionSignature(owner, payload)}`;
+}
+function requireOwnerSession(db, token) {
+  const fail = () =>
+    err("Sua sessão de dona expirou. Saia e entre de novo para continuar.");
+  const parts = String(token || "").split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) throw fail();
+  let data;
+  try {
+    data = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+  } catch {
+    throw fail();
+  }
+  const owner = db.owners.find((o) => o.id === Number(data.ownerId));
+  if (!owner || !owner.passwordHash || !(Number(data.exp) > Date.now())) {
+    throw fail();
+  }
+  const expected = ownerSessionSignature(owner, parts[0]);
+  const given = parts[1];
+  if (
+    given.length !== expected.length ||
+    !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected))
+  ) {
+    throw fail();
+  }
+  return owner;
+}
+
 // --- helpers de dados ----------------------------------------------------
 function iso(ms) {
   return ms ? new Date(ms).toISOString() : null;
@@ -372,7 +479,15 @@ function findInClinic(db, table, clinicId, id, notFoundMsg) {
   if (!row) throw err(notFoundMsg);
   return row;
 }
-function toClinic(row) {
+function platformKapsoToken(db) {
+  return db && db.settings && typeof db.settings.kapsoApiToken === "string"
+    ? db.settings.kapsoApiToken.trim()
+    : "";
+}
+function kapsoTokenForClinic(db, clinic) {
+  return platformKapsoToken(db) || (clinic.kapsoApiToken || "").trim();
+}
+function toClinic(row, db) {
   return {
     id: row.id,
     name: row.name,
@@ -384,7 +499,7 @@ function toClinic(row) {
     websiteUrl: row.websiteUrl || "",
     status: row.status,
     planName: row.planName || "MS Mensal",
-    monthlyPriceCents: row.monthlyPriceCents ?? 7500,
+    monthlyPriceCents: row.monthlyPriceCents ?? DEFAULT_MONTHLY_PRICE_CENTS,
     lifetime: row.lifetime === 1,
     stripeStatus: row.stripeStatus || "a_conectar",
     stripeCustomerId: row.stripeCustomerId ?? null,
@@ -394,20 +509,19 @@ function toClinic(row) {
     hoursJson: row.hoursJson || "[]",
     whatsappConnected:
       row.whatsappStatus === "conectado" &&
-      (row.kapsoApiToken || "").trim().length > 0 &&
+      kapsoTokenForClinic(db, row).length > 0 &&
       Boolean(row.kapsoPhoneNumberId) &&
       Boolean(row.kapsoWebhookId),
     whatsappStatus: row.whatsappStatus || "nao_conectado",
     kapsoNumberType: row.kapsoNumberType || "",
     whatsappNumber: row.whatsappNumber || "",
-    kapsoTokenPreview: (row.kapsoApiToken || "").trim()
-      ? `••••••••${row.kapsoApiToken.trim().slice(-4)}`
-      : "",
+    // A clínica nunca recebe nem vê a chave da conta Kapso da MS.
+    kapsoTokenPreview: "",
     whatsappConnectedAt: iso(row.whatsappConnectedAt),
     createdAt: iso(row.createdAt),
   };
 }
-function newClinicDefaults() {
+function newClinicDefaults(db) {
   return {
     ownerName: "",
     email: "",
@@ -417,7 +531,10 @@ function newClinicDefaults() {
     websiteUrl: "",
     status: "trial",
     planName: "MS Mensal",
-    monthlyPriceCents: 7500,
+    monthlyPriceCents:
+      db && db.settings && Number.isInteger(db.settings.monthlyPriceCents)
+        ? db.settings.monthlyPriceCents
+        : DEFAULT_MONTHLY_PRICE_CENTS,
     lifetime: 0,
     stripeStatus: "a_conectar",
     stripeCustomerId: null,
@@ -521,13 +638,16 @@ async function aiComplete(system, user) {
 
 
 // --- Kapso (WhatsApp) -----------------------------------------------------
-// Cada clínica tem a sua conta exclusiva na Kapso e cola o token dela na
-// MS. Ao conectar, a MS captura o phone_number_id, registra o webhook
-// desta clínica na Kapso (api/kapso-webhook.js recebe as mensagens) e só
-// marca "conectado" depois de token + número + webhook confirmados.
-// O número sandbox da Kapso é compartilhado (modo de teste): ele é aceito
-// explicitamente e não entra na regra de unicidade por número.
-// Token e segredo do webhook NUNCA aparecem em log.
+// Modelo decidido pela Maria: TODAS as clínicas conectam pela conta
+// Kapso dela (projeto "Ms"), com UMA chave de plataforma guardada no
+// backend. A clínica não cria conta nem cola token: a dona conecta o
+// número na conta dela e vincula esse número à clínica no painel das
+// donas. Ao vincular, a MS registra o webhook daquele número para
+// /api/kapso-webhook?clinicId=<ID> e só marca "conectado" depois de
+// chave + número + webhook confirmados. Um número só fica vinculado a
+// uma clínica por vez (inclusive o sandbox de teste).
+// Chave e segredo do webhook NUNCA aparecem em log nem voltam inteiros
+// para o frontend.
 const KAPSO_API = "https://api.kapso.ai";
 const MS_PUBLIC_URL = "https://ms-maria-wislandia.vercel.app";
 const KAPSO_SANDBOX_DIGITS = "56920403095";
@@ -586,6 +706,46 @@ function parseKapsoNumbers(body) {
     }
   }
   return numbers;
+}
+
+async function fetchKapsoNumbers(token) {
+  let res;
+  try {
+    res = await kapsoFetch(token, "/platform/v1/whatsapp/phone_numbers", {
+      method: "GET",
+    });
+  } catch {
+    throw err(
+      "Não foi possível falar com a Kapso agora. Confira sua conexão e tente de novo em instantes.",
+    );
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw err(
+      "A Kapso não reconheceu esta chave. Confira se você copiou a chave inteira criada em Integrate → API keys, no projeto Ms da sua conta, e tente de novo.",
+    );
+  }
+  if (!res.ok) {
+    throw err(
+      `A Kapso não confirmou agora (resposta ${res.status}). Tente de novo em instantes.`,
+    );
+  }
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    throw err("A Kapso respondeu de um jeito inesperado. Tente de novo em instantes.");
+  }
+  return parseKapsoNumbers(body);
+}
+
+function platformSettingsView(db) {
+  const token = platformKapsoToken(db);
+  return {
+    monthlyPriceCents: db.settings.monthlyPriceCents,
+    kapsoConfigured: Boolean(token),
+    kapsoTokenPreview: token ? `••••••••${token.slice(-4)}` : "",
+    kapsoTokenUpdatedAt: iso(db.settings.kapsoTokenUpdatedAt),
+  };
 }
 
 function newWebhookSecret() {
@@ -710,7 +870,7 @@ async function registerKapsoWebhook({ token, phoneNumberId, clinicId, secret }) 
   if (!res.ok) {
     console.error("[MS Kapso] criar webhook falhou", res.status, redactKapso(bodyText, [token, secret]));
     throw err(
-      `A Kapso aceitou o token e o número, mas não confirmou o webhook (resposta ${res.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
+      `A Kapso aceitou a chave e o número, mas não confirmou o webhook (resposta ${res.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
     );
   }
   let body = null;
@@ -731,10 +891,11 @@ async function registerKapsoWebhook({ token, phoneNumberId, clinicId, secret }) 
 
 // Melhor esforço: apaga o webhook na Kapso antes de desconectar/excluir.
 // Nunca trava a operação se a Kapso falhar; só registra no log.
-async function deleteKapsoWebhook(clinic) {
-  const token = (clinic.kapsoApiToken || "").trim();
-  const phoneNumberId = clinic.kapsoPhoneNumberId || "";
-  const webhookId = clinic.kapsoWebhookId || "";
+async function deleteKapsoWebhook(db, clinic, binding) {
+  const token = kapsoTokenForClinic(db, clinic);
+  const phoneNumberId =
+    (binding && binding.phoneNumberId) || clinic.kapsoPhoneNumberId || "";
+  const webhookId = (binding && binding.webhookId) || clinic.kapsoWebhookId || "";
   if (!token || !phoneNumberId || !webhookId) return;
   try {
     const res = await kapsoFetch(
@@ -890,6 +1051,18 @@ Responda SOMENTE com um JSON {"reply": "..."}.`;
 // leitura usam readDb(); ações de escrita usam withDb() (lê, aplica e
 // grava o documento). Erros lançados viram HTTP 400 { error }.
 
+async function clearClinicWhatsAppBinding(db, clinic) {
+  await deleteKapsoWebhook(db, clinic);
+  clinic.kapsoApiToken = "";
+  clinic.whatsappStatus = "nao_conectado";
+  clinic.whatsappNumber = "";
+  clinic.whatsappConnectedAt = null;
+  clinic.kapsoPhoneNumberId = "";
+  clinic.kapsoNumberType = "";
+  clinic.kapsoWebhookId = "";
+  clinic.kapsoWebhookSecret = "";
+}
+
 const Actions = {
   ping: {
     read: true,
@@ -925,6 +1098,13 @@ const Actions = {
     },
   },
 
+  getPublicConfig: {
+    read: true,
+    async handler(db) {
+      return { monthlyPriceCents: db.settings.monthlyPriceCents };
+    },
+  },
+
   listClinics: {
     read: true,
     async handler(db) {
@@ -934,7 +1114,7 @@ const Actions = {
         const rev = db.revenueEntries.filter((r) => r.clinicId === row.id);
         const appts = db.appointments.filter((a) => a.clinicId === row.id);
         clinics.push({
-          ...toClinic(row),
+          ...toClinic(row, db),
           patientsActive: pats.filter((p) => p.status === "ativo").length,
           patientsTotal: pats.length,
           revenueCents: rev.reduce((s, r) => s + r.amountCents, 0),
@@ -952,7 +1132,7 @@ const Actions = {
       const name = reqStr(args.name, { min: 1, max: 120, label: "o nome da clínica" });
       const passwordHash = args.password ? await hashPassword(String(args.password)) : "";
       const row = insertRow(db, "clinics", {
-        ...newClinicDefaults(),
+        ...newClinicDefaults(db),
         name,
         ownerName: optStr(args.ownerName, 120),
         email: optStr(args.email, 160),
@@ -988,7 +1168,7 @@ const Actions = {
       }
       const passwordHash = await hashPassword(password);
       const row = insertRow(db, "clinics", {
-        ...newClinicDefaults(),
+        ...newClinicDefaults(db),
         name,
         ownerName: optStr(args.ownerName, 120),
         email,
@@ -1062,113 +1242,182 @@ const Actions = {
     },
   },
 
-  connectWhatsApp: {
+  getPlatformSettings: {
+    read: true,
     async handler(db, args) {
-      const clinicId = reqId(args.clinicId, "clínica");
-      const clinic = findClinic(db, clinicId);
-      const kapsoToken = reqStr(args.kapsoToken, { min: 8, max: 600, label: "o token completo da Kapso (chave de API)" });
-      const whatsappNumber = optStr(args.whatsappNumber, 40);
-      const others = db.clinics.filter((c) => c.whatsappStatus === "conectado" && c.id !== clinicId);
-      if (others.some((c) => (c.kapsoApiToken || "").trim() === kapsoToken)) {
-        throw err("Este token já está conectado em outra clínica. Cada clínica precisa da sua conta exclusiva na Kapso, com o seu próprio token.");
-      }
-      let kapsoRes;
-      try {
-        kapsoRes = await kapsoFetch(kapsoToken, "/platform/v1/whatsapp/phone_numbers", { method: "GET" });
-      } catch {
-        throw err("Não foi possível falar com a Kapso agora para validar o token. O WhatsApp continua não conectado — confira sua conexão e tente de novo em instantes.");
-      }
-      if (kapsoRes.status === 401 || kapsoRes.status === 403) {
-        throw err("Token inválido: a Kapso não reconheceu esta chave de API. O WhatsApp continua não conectado. Confira se você copiou o token inteiro da chave criada em Integrations → API keys, na conta exclusiva desta clínica, e tente de novo.");
-      }
-      if (!kapsoRes.ok) {
-        throw err(`A Kapso não confirmou a conexão agora (resposta ${kapsoRes.status}). O WhatsApp continua não conectado — tente de novo em instantes.`);
-      }
-      let kapsoBody;
-      try {
-        kapsoBody = await kapsoRes.json();
-      } catch {
-        throw err("A Kapso respondeu de um jeito inesperado e não confirmou a conexão. O WhatsApp continua não conectado — tente de novo em instantes.");
-      }
-      const kapsoNumbers = parseKapsoNumbers(kapsoBody);
-      console.error(
-        "[MS Kapso] conectar clínica", clinicId,
-        "números na conta:", kapsoNumbers.length,
-        kapsoNumbers.map((n) => `${n.sandbox ? "sandbox" : "produção"}:${n.normalized || "sem-número"}:id=${n.phoneNumberId ? "sim" : "não"}`).join(","),
+      requireOwnerSession(db, args.ownerSessionToken);
+      return platformSettingsView(db);
+    },
+  },
+
+  setMonthlyPrice: {
+    async handler(db, args) {
+      requireOwnerSession(db, args.ownerSessionToken);
+      db.settings.monthlyPriceCents = reqInt(args.monthlyPriceCents, {
+        min: 0,
+        max: 10000000,
+        label: "valor mensal",
+      });
+      return platformSettingsView(db);
+    },
+  },
+
+  setPlatformKapsoToken: {
+    async handler(db, args) {
+      requireOwnerSession(db, args.ownerSessionToken);
+      const token = reqStr(args.kapsoToken, {
+        min: 8,
+        max: 600,
+        label: "a chave completa da Kapso",
+      });
+      const numbers = await fetchKapsoNumbers(token);
+      const availableIds = new Set(numbers.map((n) => n.phoneNumberId).filter(Boolean));
+      const boundMissing = db.clinics.filter(
+        (c) =>
+          c.whatsappStatus === "conectado" &&
+          c.kapsoPhoneNumberId &&
+          !availableIds.has(c.kapsoPhoneNumberId),
       );
-      if (kapsoNumbers.length === 0) {
-        throw err("O token foi aceito pela Kapso, mas ainda não há nenhum número de WhatsApp nesta conta — nem o número de teste (sandbox). Na Kapso, ative a sessão de teste em Phone numbers → Sandbox WhatsApp ou conecte o número desta clínica, e depois cole o token aqui de novo. O WhatsApp continua não conectado.");
-      }
-      const typedDigits = digitsOnly(whatsappNumber);
-      let chosen = null;
-      if (typedDigits) {
-        chosen = kapsoNumbers.find(
-          (n) =>
-            n.normalized === typedDigits ||
-            (typedDigits.length >= 8 && n.normalized.endsWith(typedDigits)) ||
-            (n.normalized.length >= 8 && typedDigits.endsWith(n.normalized)),
+      if (boundMissing.length > 0) {
+        throw err(
+          `Esta chave não enxerga o número já vinculado a ${boundMissing
+            .map((c) => c.name)
+            .join(", ")}. A chave atual foi mantida para não derrubar a conexão. Confira se a chave é do projeto Ms da sua conta Kapso.`,
         );
-        if (!chosen) {
-          throw err(`Este número não aparece na conta da Kapso deste token. A Kapso confirmou nesta conta: ${kapsoNumbers.map((n) => `${n.display || n.normalized}${n.sandbox ? " (número de teste sandbox)" : ""}`).join(", ")}. Deixe o campo do número em branco para a MS usar o número confirmado pela Kapso — o WhatsApp continua não conectado.`);
-        }
-      } else {
-        const production = kapsoNumbers.filter((n) => !n.sandbox);
-        if (production.length === 1) {
-          chosen = production[0];
-        } else if (production.length > 1) {
-          throw err(`Esta conta da Kapso tem mais de um número conectado (${production.map((n) => n.display || n.normalized).join(", ")}). Informe no campo o número que é desta clínica, para a MS conectar o número certo.`);
-        } else {
-          // Só o número de teste: aceito explicitamente como modo de teste.
-          chosen = kapsoNumbers[0];
-        }
       }
-      if (!chosen.phoneNumberId) {
-        throw err("A Kapso confirmou o número, mas não informou o identificador dele (phone_number_id), então a MS não consegue receber as mensagens. O WhatsApp continua não conectado — tente de novo em instantes.");
+      db.settings.kapsoApiToken = token;
+      db.settings.kapsoTokenUpdatedAt = Date.now();
+      for (const clinic of db.clinics) clinic.kapsoApiToken = "";
+      console.error(
+        "[MS Kapso] chave da plataforma atualizada; números na conta:",
+        numbers.length,
+      );
+      return { ...platformSettingsView(db), numbersCount: numbers.length };
+    },
+  },
+
+  listPlatformKapsoNumbers: {
+    read: true,
+    async handler(db, args) {
+      requireOwnerSession(db, args.ownerSessionToken);
+      const token = platformKapsoToken(db);
+      if (!token) {
+        return { ...platformSettingsView(db), numbers: [] };
       }
-      if (!chosen.sandbox) {
-        // Unicidade em produção: phone_number_id e número, por clínica.
-        if (others.some((c) => (c.kapsoPhoneNumberId || "") !== "" && c.kapsoPhoneNumberId === chosen.phoneNumberId)) {
-          throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
-        }
-        if (chosen.normalized && others.some((c) => c.kapsoNumberType !== "sandbox" && digitsOnly(c.whatsappNumber) !== "" && digitsOnly(c.whatsappNumber) === chosen.normalized)) {
-          throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
-        }
+      const numbers = await fetchKapsoNumbers(token);
+      return {
+        ...platformSettingsView(db),
+        numbers: numbers.map((n) => {
+          const linked = db.clinics.find(
+            (c) => c.kapsoPhoneNumberId && c.kapsoPhoneNumberId === n.phoneNumberId,
+          );
+          return {
+            phoneNumberId: n.phoneNumberId,
+            display: n.display || n.normalized,
+            normalized: n.normalized,
+            sandbox: n.sandbox,
+            linkedClinicId: linked ? linked.id : null,
+            linkedClinicName: linked ? linked.name : "",
+          };
+        }),
+      };
+    },
+  },
+
+  bindClinicWhatsApp: {
+    async handler(db, args) {
+      requireOwnerSession(db, args.ownerSessionToken);
+      const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+      const phoneNumberId = reqStr(args.phoneNumberId, {
+        min: 1,
+        max: 200,
+        label: "o número para vincular",
+      });
+      const token = platformKapsoToken(db);
+      if (!token) {
+        throw err(
+          "Primeiro salve a chave da conta Kapso da MS no painel das donas.",
+        );
       }
-      // Registra o webhook na Kapso antes de marcar conectado. Se a Kapso
-      // não confirmar, nada é gravado (o erro desfaz a escrita).
+      const numbers = await fetchKapsoNumbers(token);
+      const chosen = numbers.find((n) => n.phoneNumberId === phoneNumberId);
+      if (!chosen) {
+        throw err(
+          "Este número não aparece na conta Kapso da MS. Atualize a lista de números e tente de novo.",
+        );
+      }
+      const other = db.clinics.find(
+        (c) => c.id !== clinic.id && c.kapsoPhoneNumberId === chosen.phoneNumberId,
+      );
+      if (other) {
+        throw err(
+          `Este número já está vinculado a ${other.name}. Desvincule lá antes de usar nesta clínica.`,
+        );
+      }
+      const oldBinding = {
+        phoneNumberId: clinic.kapsoPhoneNumberId || "",
+        webhookId: clinic.kapsoWebhookId || "",
+      };
       const secret = clinic.kapsoWebhookSecret || newWebhookSecret();
       const registered = await registerKapsoWebhook({
-        token: kapsoToken,
+        token,
         phoneNumberId: chosen.phoneNumberId,
-        clinicId,
+        clinicId: clinic.id,
         secret,
       });
-      const webhookId = registered.webhookId;
-      clinic.kapsoApiToken = kapsoToken;
+      if (
+        oldBinding.phoneNumberId &&
+        oldBinding.phoneNumberId !== chosen.phoneNumberId &&
+        oldBinding.webhookId
+      ) {
+        await deleteKapsoWebhook(db, clinic, oldBinding);
+      }
+      clinic.kapsoApiToken = "";
       clinic.whatsappStatus = "conectado";
       clinic.whatsappNumber = chosen.display || chosen.normalized;
       clinic.whatsappConnectedAt = Date.now();
       clinic.kapsoPhoneNumberId = chosen.phoneNumberId;
       clinic.kapsoNumberType = chosen.sandbox ? "sandbox" : "production";
-      clinic.kapsoWebhookId = webhookId;
+      clinic.kapsoWebhookId = registered.webhookId;
       clinic.kapsoWebhookSecret = registered.secret;
-      console.error("[MS Kapso] clínica", clinicId, "conectada em modo", clinic.kapsoNumberType);
-      return { ok: true, whatsappNumber: clinic.whatsappNumber, kapsoNumberType: clinic.kapsoNumberType };
+      console.error(
+        "[MS Kapso] clínica",
+        clinic.id,
+        "vinculada em modo",
+        clinic.kapsoNumberType,
+      );
+      return {
+        ok: true,
+        whatsappNumber: clinic.whatsappNumber,
+        kapsoNumberType: clinic.kapsoNumberType,
+      };
+    },
+  },
+
+  unbindClinicWhatsApp: {
+    async handler(db, args) {
+      requireOwnerSession(db, args.ownerSessionToken);
+      const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+      await clearClinicWhatsAppBinding(db, clinic);
+      return { ok: true };
+    },
+  },
+
+  // Compatibilidade: o modelo antigo (clínica colando token) foi
+  // encerrado. Nenhum token de clínica é aceito mais.
+  connectWhatsApp: {
+    async handler() {
+      throw err(
+        "Agora o número de WhatsApp da clínica é conectado pela equipe da MS. Fale com a MS para conectar o seu número.",
+      );
     },
   },
 
   disconnectWhatsApp: {
     async handler(db, args) {
+      requireOwnerSession(db, args.ownerSessionToken);
       const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
-      await deleteKapsoWebhook(clinic);
-      clinic.kapsoApiToken = "";
-      clinic.whatsappStatus = "nao_conectado";
-      clinic.whatsappNumber = "";
-      clinic.whatsappConnectedAt = null;
-      clinic.kapsoPhoneNumberId = "";
-      clinic.kapsoNumberType = "";
-      clinic.kapsoWebhookId = "";
-      clinic.kapsoWebhookSecret = "";
+      await clearClinicWhatsAppBinding(db, clinic);
       return { ok: true };
     },
   },
@@ -1260,7 +1509,7 @@ const Actions = {
       }
       const valid = await verifyPassword(password, owner.passwordHash);
       if (!valid) throw err("E-mail ou senha incorretos. Confira e tente de novo.");
-      return { ok: true, owner: { id: owner.id, name: owner.name, sharePercent: owner.sharePercent } };
+      return { ok: true, owner: { id: owner.id, name: owner.name, sharePercent: owner.sharePercent }, ownerSessionToken: issueOwnerSession(owner) };
     },
   },
 
@@ -1281,7 +1530,7 @@ const Actions = {
       if (owner && owner.passwordHash) {
         const valid = await verifyPassword(password, owner.passwordHash);
         if (valid) {
-          return { ok: true, kind: "dono", clinic: null, owner: { id: owner.id, name: owner.name, sharePercent: owner.sharePercent } };
+          return { ok: true, kind: "dono", clinic: null, owner: { id: owner.id, name: owner.name, sharePercent: owner.sharePercent }, ownerSessionToken: issueOwnerSession(owner) };
         }
       }
       // 2) Clínicas — mesmas regras do loginClinic (bloqueio e primeira
@@ -1307,7 +1556,7 @@ const Actions = {
             return { ok: true };
           });
         }
-        return { ok: true, kind: "clinica", clinic: { id: clinic.id, name: clinic.name }, owner: null };
+        return { ok: true, kind: "clinica", clinic: { id: clinic.id, name: clinic.name }, owner: null, ownerSessionToken: "" };
       }
       throw err("E-mail ou senha incorretos. Confira e tente de novo.");
     },
@@ -1317,7 +1566,7 @@ const Actions = {
     async handler(db, args) {
       const clinicId = reqId(args.clinicId, "clínica");
       const clinic = findClinic(db, clinicId);
-      await deleteKapsoWebhook(clinic);
+      await deleteKapsoWebhook(db, clinic);
       for (const t of ["services", "clinicPlans", "patients", "appointments", "revenueEntries", "outreach", "reminders"]) {
         db[t] = db[t].filter((r) => r.clinicId !== clinicId);
       }
@@ -1347,7 +1596,7 @@ Actions.getClinicPanel = {
     const serviceName = new Map(services.map((s) => [s.id, s.name]));
     const apptById = new Map(appointments.map((a) => [a.id, a]));
     return {
-      clinic: toClinic(clinic),
+      clinic: toClinic(clinic, db),
       services: services.map((s) => ({ id: s.id, name: s.name, priceCents: s.priceCents, durationMin: s.durationMin, description: s.description || "", active: s.active === 1 })),
       plans: plans.map((p) => ({ id: p.id, name: p.name, priceCents: p.priceCents, description: p.description || "", active: p.active === 1, patientsCount: patients.filter((pt) => pt.planId === p.id).length })),
       patients: patients.map((p) => ({ id: p.id, name: p.name, phone: p.phone || "", status: p.status, lastVisit: p.lastVisit || "", planId: p.planId ?? null, notes: p.notes || "" })),
@@ -1716,4 +1965,4 @@ module.exports = handleAction;
 module.exports.default = handleAction;
 // Internos compartilhados com api/kapso-webhook.js (mesmo banco e mesma
 // lógica da agente; sem duplicar código).
-module.exports._ms = { readDb, withDb, agentReply, sendKapsoText, digitsOnly };
+module.exports._ms = { readDb, withDb, agentReply, sendKapsoText, digitsOnly, kapsoTokenForClinic };

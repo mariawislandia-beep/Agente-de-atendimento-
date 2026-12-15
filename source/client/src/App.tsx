@@ -20,20 +20,17 @@ Crown,
 ExternalLink,
 Eye,
 EyeOff,
-Frame,
 Globe,
 KeyRound,
 LayoutDashboard,
 LifeBuoy,
 Lock,
 LogOut,
-Maximize2,
 Menu,
 MessageCircle,
 MessageCircleHeart,
 Pencil,
 Phone,
-Minimize2,
 PiggyBank,
 Plus,
 RefreshCw,
@@ -87,6 +84,17 @@ function todayStr(): string {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const DEFAULT_MONTHLY_PRICE_CENTS = 49990;
+
+function useMonthlyPriceCents(): number {
+  const config = useQuery({
+    queryKey: ["public-config"],
+    queryFn: () => api.getPublicConfig({}),
+    staleTime: 60_000,
+  });
+  return config.data?.monthlyPriceCents ?? DEFAULT_MONTHLY_PRICE_CENTS;
 }
 
 function fmtDateBR(isoDate: string): string {
@@ -284,6 +292,7 @@ function SalesPage({
   onLogin: () => void;
   onSignup: () => void;
 }) {
+  const monthlyPriceCents = useMonthlyPriceCents();
   return (
     <div>
       {/* HERO */}
@@ -310,7 +319,7 @@ function SalesPage({
             <div className="mt-7 flex flex-wrap items-end gap-5">
               <div>
                 <p className="font-display text-4xl font-extrabold">
-                  <span className="ms-price-text">R$ 75</span><span className="text-lg font-bold text-[#c4a3ff]">/mês</span>
+                  <span className="ms-price-text">{brl(monthlyPriceCents)}</span><span className="text-lg font-bold text-[#c4a3ff]">/mês</span>
                 </p>
                 <p className="text-sm text-[#cbbde6]">por clínica</p>
               </div>
@@ -434,7 +443,7 @@ function SalesPage({
                 Crie a conta da sua clínica em menos de um minuto — ou entre se você já tem conta.
               </p>
               <p className="font-display mt-6 text-5xl font-extrabold">
-                <span className="ms-price-text">R$ 75</span><span className="text-xl font-bold text-[#c4a3ff]">/mês</span>
+                <span className="ms-price-text">{brl(monthlyPriceCents)}</span><span className="text-xl font-bold text-[#c4a3ff]">/mês</span>
               </p>
               <p className="text-sm text-[#cbbde6]">por clínica · cancele quando quiser</p>
               <ul className="mx-auto mt-6 max-w-sm space-y-2.5 text-left text-[#e9ddff]/95">
@@ -490,9 +499,10 @@ function AuthPage({
 }: {
   initialTab: "entrar" | "cadastro";
   onClinicLogin: (clinicId: number) => void;
-  onAdminLogin: (ownerName: string) => void;
+  onAdminLogin: (ownerName: string, ownerSessionToken: string) => void;
 }) {
   const queryClient = useQueryClient();
+  const monthlyPriceCents = useMonthlyPriceCents();
   const [tab, setTab] = useState<"entrar" | "cadastro">(initialTab);
   useEffect(() => { setTab(initialTab); }, [initialTab]);
 
@@ -520,7 +530,7 @@ function AuthPage({
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["clinics"] });
       if (res.kind === "dono" && res.owner) {
-        onAdminLogin(res.owner.name);
+        onAdminLogin(res.owner.name, res.ownerSessionToken ?? "");
       } else if (res.clinic) {
         onClinicLogin(res.clinic.id);
       }
@@ -566,7 +576,9 @@ function AuthPage({
           {tab === "entrar" ? "Entrar na sua conta" : "Criar sua conta"}
         </h1>
         <p className="mt-1 text-sm text-[var(--dim)]">
-          {tab === "entrar" ? "Um login só para clínicas e para os donos da MS." : "Cadastre sua clínica e acesse o painel. R$ 75/mês por clínica."}
+          {tab === "entrar"
+            ? "Um login só para clínicas e para os donos da MS."
+            : `Cadastre sua clínica e acesse o painel. ${brl(monthlyPriceCents)}/mês por clínica.`}
         </p>
       </div>
 
@@ -750,14 +762,432 @@ function OwnersSection() {
   );
 }
 
+function PlatformSettingsSection({
+  clinics,
+  adminToken,
+}: {
+  clinics: ClinicListItem[];
+  adminToken: string;
+}) {
+  const queryClient = useQueryClient();
+  const settings = useQuery({
+    queryKey: ["platform-settings"],
+    queryFn: () => api.getPlatformSettings({ ownerSessionToken: adminToken }),
+    enabled: Boolean(adminToken),
+  });
+  const numbers = useQuery({
+    queryKey: ["platform-kapso-numbers"],
+    queryFn: () =>
+      api.listPlatformKapsoNumbers({ ownerSessionToken: adminToken }),
+    enabled: Boolean(adminToken),
+  });
+  const [priceInput, setPriceInput] = useState("");
+  const [priceDirty, setPriceDirty] = useState(false);
+  const [priceMsg, setPriceMsg] = useState("");
+  const [priceError, setPriceError] = useState("");
+  const [kapsoToken, setKapsoToken] = useState("");
+  const [showKapsoToken, setShowKapsoToken] = useState(false);
+  const [kapsoMsg, setKapsoMsg] = useState("");
+  const [kapsoError, setKapsoError] = useState("");
+  const [selectedClinic, setSelectedClinic] = useState<Record<string, string>>(
+    {},
+  );
+
+  useEffect(() => {
+    if (settings.data && !priceDirty) {
+      setPriceInput(centsToInput(settings.data.monthlyPriceCents));
+    }
+  }, [settings.data, priceDirty]);
+
+  const invalidatePlatform = () => {
+    void queryClient.invalidateQueries({ queryKey: ["platform-settings"] });
+    void queryClient.invalidateQueries({
+      queryKey: ["platform-kapso-numbers"],
+    });
+    void queryClient.invalidateQueries({ queryKey: ["public-config"] });
+    void queryClient.invalidateQueries({ queryKey: ["clinics"] });
+  };
+
+  const savePrice = useMutation({
+    mutationFn: () =>
+      api.setMonthlyPrice({
+        ownerSessionToken: adminToken,
+        monthlyPriceCents: inputToCents(priceInput),
+      }),
+    onSuccess: (res) => {
+      setPriceDirty(false);
+      setPriceInput(centsToInput(res.monthlyPriceCents));
+      setPriceError("");
+      setPriceMsg(
+        `Valor mensal salvo: ${brl(res.monthlyPriceCents)}/mês por clínica. Ele já aparece na página de vendas e vale para clínicas novas.`,
+      );
+      invalidatePlatform();
+    },
+    onError: (e) =>
+      setPriceError(
+        e instanceof Error ? e.message : "Não foi possível salvar o valor.",
+      ),
+  });
+
+  const saveKapsoToken = useMutation({
+    mutationFn: () =>
+      api.setPlatformKapsoToken({
+        ownerSessionToken: adminToken,
+        kapsoToken: kapsoToken.trim(),
+      }),
+    onSuccess: (res) => {
+      setKapsoToken("");
+      setShowKapsoToken(false);
+      setKapsoError("");
+      setKapsoMsg(
+        `Conta Kapso da MS salva e confirmada (${res.numbersCount} número(s) na conta). Agora vincule cada número à sua clínica abaixo.`,
+      );
+      invalidatePlatform();
+    },
+    onError: (e) =>
+      setKapsoError(
+        e instanceof Error ? e.message : "Não foi possível salvar a chave.",
+      ),
+  });
+
+  const bindNumber = useMutation({
+    mutationFn: (args: { clinicId: number; phoneNumberId: string }) =>
+      api.bindClinicWhatsApp({ ownerSessionToken: adminToken, ...args }),
+    onSuccess: (res) => {
+      setKapsoError("");
+      setKapsoMsg(
+        `Número ${res.whatsappNumber} vinculado${res.kapsoNumberType === "sandbox" ? " em modo de teste" : ""}. A clínica já pode receber atendimento neste WhatsApp.`,
+      );
+      invalidatePlatform();
+    },
+    onError: (e) =>
+      setKapsoError(
+        e instanceof Error ? e.message : "Não foi possível vincular o número.",
+      ),
+  });
+
+  const unbindNumber = useMutation({
+    mutationFn: (clinicId: number) =>
+      api.unbindClinicWhatsApp({ ownerSessionToken: adminToken, clinicId }),
+    onSuccess: () => {
+      setKapsoError("");
+      setKapsoMsg("Número desvinculado da clínica.");
+      invalidatePlatform();
+    },
+    onError: (e) =>
+      setKapsoError(
+        e instanceof Error ? e.message : "Não foi possível desvincular agora.",
+      ),
+  });
+
+  if (!adminToken) {
+    return (
+      <section className="mt-5 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]">
+        <p className="font-bold text-[var(--text)]">
+          Valor mensal e conta Kapso da MS
+        </p>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          Para alterar o valor mensal ou vincular números de WhatsApp, saia e
+          entre de novo com o acesso de dona. É uma proteção extra para essas
+          configurações.
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      className="mt-5 space-y-5 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]"
+      aria-label="Configurações da plataforma MS"
+    >
+      <div>
+        <h2 className="font-display text-lg font-bold text-[var(--text)]">
+          Valor mensal da MS
+        </h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          Este é o valor por clínica mostrado na página de vendas e usado como
+          mensalidade padrão de clínica nova. Clínicas já cadastradas mantêm a
+          mensalidade delas — para mudar uma clínica específica, use “Plano e
+          cobrança” no cartão dela.
+        </p>
+        <div className="mt-3 flex flex-wrap items-end gap-3">
+          <div className="min-w-48 flex-1 sm:max-w-xs">
+            <Field label="Valor mensal por clínica (R$)">
+              <input
+                className={inputCls}
+                value={priceInput}
+                onChange={(e) => {
+                  setPriceInput(e.target.value);
+                  setPriceDirty(true);
+                  setPriceMsg("");
+                }}
+                inputMode="decimal"
+                placeholder="499,90"
+                aria-label="Valor mensal da MS em reais"
+              />
+            </Field>
+          </div>
+          <button
+            type="button"
+            className={btnPrimary}
+            disabled={savePrice.isPending || settings.isPending}
+            onClick={() => {
+              setPriceError("");
+              setPriceMsg("");
+              savePrice.mutate();
+            }}
+          >
+            {savePrice.isPending ? "Salvando…" : "Salvar valor"}
+          </button>
+        </div>
+        {settings.data && (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            Valor atual:{" "}
+            <strong className="text-[var(--text)]">
+              {brl(settings.data.monthlyPriceCents)}/mês
+            </strong>
+          </p>
+        )}
+        {priceMsg && (
+          <p role="status" className="mt-2 font-semibold text-[var(--accent)]">
+            {priceMsg}
+          </p>
+        )}
+        {priceError && (
+          <p role="alert" className="mt-2 font-semibold text-[var(--danger)]">
+            {priceError}
+          </p>
+        )}
+      </div>
+
+      <div className="border-t border-[var(--border)] pt-5">
+        <h2 className="font-display flex items-center gap-2 text-lg font-bold text-[var(--text)]">
+          <MessageCircle size={20} className="text-[var(--accent)]" aria-hidden />
+          Conta Kapso da MS
+        </h2>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          Todas as clínicas conectam pela sua conta Kapso (projeto Ms). Cole a
+          chave uma única vez aqui; a clínica não cola chave nenhuma. Depois,
+          vincule cada número da sua conta à clínica certa.
+        </p>
+        {settings.data && (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            {settings.data.kapsoConfigured
+              ? `Chave salva: ${settings.data.kapsoTokenPreview}`
+              : "Nenhuma chave salva ainda."}
+          </p>
+        )}
+        <div className="mt-3 flex flex-wrap items-end gap-3">
+          <div className="min-w-64 flex-1">
+            <label className={labelCls} htmlFor="platform-kapso-token">
+              Chave de API da sua conta Kapso
+            </label>
+            <div className="flex gap-2">
+              <input
+                id="platform-kapso-token"
+                type={showKapsoToken ? "text" : "password"}
+                className={inputCls}
+                value={kapsoToken}
+                onChange={(e) => setKapsoToken(e.target.value)}
+                placeholder={
+                  settings.data?.kapsoConfigured
+                    ? "Cole aqui somente para trocar a chave"
+                    : "Cole aqui a chave do projeto Ms"
+                }
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                className={btnGhost}
+                onClick={() => setShowKapsoToken((v) => !v)}
+                aria-label={showKapsoToken ? "Ocultar chave" : "Mostrar chave"}
+              >
+                {showKapsoToken ? (
+                  <EyeOff size={17} aria-hidden />
+                ) : (
+                  <Eye size={17} aria-hidden />
+                )}
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            className={btnPrimary}
+            disabled={saveKapsoToken.isPending || kapsoToken.trim().length < 8}
+            onClick={() => {
+              setKapsoError("");
+              setKapsoMsg("");
+              saveKapsoToken.mutate();
+            }}
+          >
+            <KeyRound size={16} aria-hidden />
+            {saveKapsoToken.isPending ? "Confirmando na Kapso…" : "Salvar chave"}
+          </button>
+        </div>
+
+        <div className="mt-4 rounded-2xl bg-[var(--surface-2)] p-4 text-sm leading-relaxed text-[var(--dim)]">
+          <p className="font-bold text-[var(--text)]">
+            Para conectar o número de uma clínica nova
+          </p>
+          <ol className="mt-1 list-decimal space-y-1 pl-5">
+            <li>
+              Na sua Kapso, abra <strong className="text-[var(--text)]">Phone numbers → + Number</strong> e
+              conecte o número da clínica pelo fluxo da Meta, com a autorização
+              dela.
+            </li>
+            <li>Volte aqui, toque em “Atualizar lista”.</li>
+            <li>Escolha a clínica ao lado do número e toque em “Vincular”.</li>
+          </ol>
+          <a
+            href="https://app.kapso.ai/"
+            target="_blank"
+            rel="noreferrer"
+            className="mt-2 inline-flex items-center gap-1.5 font-bold text-[var(--accent)] underline"
+          >
+            Abrir minha Kapso <ExternalLink size={15} aria-hidden />
+          </a>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-bold text-[var(--text)]">
+            Números na conta Kapso da MS
+          </h3>
+          <button
+            type="button"
+            className={btnGhost}
+            disabled={numbers.isFetching}
+            onClick={() => void numbers.refetch()}
+          >
+            <RefreshCw size={16} aria-hidden />
+            {numbers.isFetching ? "Atualizando…" : "Atualizar lista"}
+          </button>
+        </div>
+        {numbers.isPending && (
+          <p className="mt-2 text-sm text-[var(--dim)]">Carregando números…</p>
+        )}
+        {numbers.error && (
+          <p role="alert" className="mt-2 font-semibold text-[var(--danger)]">
+            {numbers.error instanceof Error
+              ? numbers.error.message
+              : "Não foi possível listar os números agora."}
+          </p>
+        )}
+        {numbers.data && numbers.data.numbers.length === 0 && (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            {numbers.data.kapsoConfigured
+              ? "Nenhum número encontrado nesta conta ainda. Conecte um número na Kapso e atualize a lista."
+              : "Salve a chave da sua conta Kapso para ver os números aqui."}
+          </p>
+        )}
+        {numbers.data && numbers.data.numbers.length > 0 && (
+          <ul className="mt-3 space-y-3">
+            {numbers.data.numbers.map((n) => {
+              const chosenClinicId =
+                selectedClinic[n.phoneNumberId] ??
+                (n.linkedClinicId
+                  ? String(n.linkedClinicId)
+                  : clinics[0]
+                    ? String(clinics[0].id)
+                    : "");
+              return (
+                <li
+                  key={n.phoneNumberId}
+                  className="rounded-2xl bg-[var(--surface-2)] p-4"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Phone size={17} className="text-[var(--accent)]" aria-hidden />
+                    <strong className="text-[var(--text)]">
+                      {n.display || n.normalized}
+                    </strong>
+                    <span className="rounded-full bg-[var(--surface)] px-2.5 py-0.5 text-xs font-bold text-[var(--dim)] ring-1 ring-[var(--border)]">
+                      {n.sandbox ? "Número de teste" : "Número da clínica"}
+                    </span>
+                    {n.linkedClinicName && (
+                      <span className="text-sm font-semibold text-[var(--accent)]">
+                        Vinculado a {n.linkedClinicName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-end gap-3">
+                    <div className="min-w-56 flex-1 sm:max-w-sm">
+                      <Field label="Clínica deste número">
+                        <select
+                          className={inputCls}
+                          value={chosenClinicId}
+                          onChange={(e) =>
+                            setSelectedClinic((prev) => ({
+                              ...prev,
+                              [n.phoneNumberId]: e.target.value,
+                            }))
+                          }
+                          aria-label={`Clínica do número ${n.display || n.normalized}`}
+                        >
+                          {clinics.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                    </div>
+                    <button
+                      type="button"
+                      className={btnPrimary}
+                      disabled={
+                        bindNumber.isPending ||
+                        !chosenClinicId ||
+                        Number(chosenClinicId) === n.linkedClinicId
+                      }
+                      onClick={() =>
+                        bindNumber.mutate({
+                          clinicId: Number(chosenClinicId),
+                          phoneNumberId: n.phoneNumberId,
+                        })
+                      }
+                    >
+                      {n.linkedClinicId ? "Vincular a esta clínica" : "Vincular"}
+                    </button>
+                    {n.linkedClinicId && (
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-2 rounded-xl px-3 py-2 font-semibold text-[var(--danger)]"
+                        disabled={unbindNumber.isPending}
+                        onClick={() => unbindNumber.mutate(n.linkedClinicId!)}
+                      >
+                        Desvincular
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {kapsoMsg && (
+          <p role="status" className="mt-3 font-semibold text-[var(--accent)]">
+            {kapsoMsg}
+          </p>
+        )}
+        {kapsoError && (
+          <p role="alert" className="mt-3 font-semibold text-[var(--danger)]">
+            {kapsoError}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function SuperAdmin({
   onOpenClinic,
   onLogout,
   adminName = "",
+  adminToken = "",
 }: {
   onOpenClinic: (id: number) => void;
   onLogout: () => void;
   adminName?: string;
+  adminToken?: string;
 }) {
   const queryClient = useQueryClient();
   const clinics = useQuery({ queryKey: ["clinics"], queryFn: () => api.listClinics({}) });
@@ -823,6 +1253,7 @@ function SuperAdmin({
       )}
 
       <OwnersSection />
+      <PlatformSettingsSection clinics={all} adminToken={adminToken} />
 
       <div className="mt-6 flex flex-wrap gap-2" role="group" aria-label="Filtrar clínicas por situação">
         {(
@@ -1019,9 +1450,6 @@ type PanelTab =
   | "perfil"
   | "suporte";
 
-const KAPSO_URL = "https://kapso.com/whatsapp-cloud-api";
-const KAPSO_SIGNUP_URL = "https://app.kapso.ai/users/sign_up";
-const KAPSO_APP_URL = "https://app.kapso.ai/";
 
 function usePanelInvalidate(clinicId: number) {
   const queryClient = useQueryClient();
@@ -1105,14 +1533,14 @@ function Overview({
                 WhatsApp ainda não conectado
               </h3>
               <p className="mt-1 leading-relaxed text-[var(--dim)]">
-                Conecte o WhatsApp desta clínica com a sua conta exclusiva da Kapso
-                para a MS gerenciar o atendimento automático desta loja: respostas,
-                agendamentos, lembretes e retornos — só com os pacientes, serviços
-                e regras desta clínica.
+                O número de WhatsApp desta clínica é conectado pela equipe da
+                MS. Assim que estiver conectado, a MS gerencia o atendimento
+                automático desta clínica: respostas, agendamentos, lembretes e
+                retornos — só com os pacientes, serviços e regras dela.
               </p>
             </div>
             <button type="button" className={btnPrimary} onClick={() => go("whatsapp")}>
-              Conectar WhatsApp <ArrowRight size={17} aria-hidden />
+              Ver WhatsApp <ArrowRight size={17} aria-hidden />
             </button>
           </div>
         </section>
@@ -2291,271 +2719,12 @@ function AgentTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
 
 /* ------------------------------------------------------------ WhatsApp */
 
-/* Kapso dentro da MS: o dono cria a conta, cria o projeto, conecta o
-   número e gera a chave de API sem sair desta aba — a Kapso abre numa
-   área incorporada (iframe) ou, quando a própria Kapso bloqueia a
-   incorporação (ela envia X-Frame-Options: SAMEORIGIN), numa janela
-   por cima da MS, com o campo do token logo abaixo. */
-
-const KAPSO_STEPS = [
-  "Criar a conta exclusiva desta clínica na Kapso",
-  "Criar o projeto desta clínica",
-  "Conectar o número de WhatsApp desta clínica",
-  "Criar a chave de API (Integrations → API keys) e copiar o token",
-  "Colar o token no campo aqui embaixo e tocar em Conectar WhatsApp",
-] as const;
-
-function KapsoEmbed({ clinicId, connected }: { clinicId: number; connected: boolean }) {
-  const storageKey = `ms-kapso-passos-${clinicId}`;
-  const [started, setStarted] = useState(false);
-  const [view, setView] = useState<"conta" | "painel">("conta");
-  const [reloadKey, setReloadKey] = useState(0);
-  const [expanded, setExpanded] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-  const [steps, setSteps] = useState<boolean[]>(() => {
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-          return KAPSO_STEPS.map((_, i) => parsed[i] === true);
-        }
-      }
-    } catch {
-      /* sem persistência disponível — segue sem marcar */
-    }
-    return KAPSO_STEPS.map(() => false);
-  });
-  const toggleStep = (i: number) => {
-    setSteps((prev) => {
-      const next = prev.map((v, j) => (j === i ? !v : v));
-      try {
-        window.localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {
-        /* progresso fica só nesta sessão */
-      }
-      return next;
-    });
-  };
-  const doneCount = steps.filter(Boolean).length;
-  const src = view === "conta" ? KAPSO_SIGNUP_URL : KAPSO_APP_URL;
-  const load = (v: "conta" | "painel") => {
-    setView(v);
-    setStarted(true);
-    setLoaded(false);
-  };
-  const openPopup = () => {
-    window.open(
-      src,
-      "kapso-dentro-da-ms",
-      "width=1120,height=820,menubar=no,toolbar=no,location=yes",
-    );
-  };
-
-  return (
-    <section
-      className="overflow-hidden rounded-3xl bg-[var(--surface)] ring-1 ring-[var(--border)]"
-      aria-label="Kapso dentro da MS"
-    >
-      <div className="p-5 pb-4">
-        <div className="flex flex-wrap items-start gap-4">
-          <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[var(--surface-2)] text-[var(--accent)]">
-            <Frame size={24} aria-hidden />
-          </span>
-          <div className="min-w-56 flex-1">
-            <h4 className="font-display text-lg font-bold text-[var(--text)]">
-              Kapso dentro da MS
-            </h4>
-            <p className="mt-1 leading-relaxed text-[var(--dim)]">
-              {connected
-                ? "Tente abrir o painel da sua Kapso aqui dentro para ajustar projeto, número ou chaves. Se a Kapso bloquear a exibição incorporada, use “Abrir em janela” — a Kapso abre por cima e a MS continua aberta aqui."
-                : "Tudo em uma tela só: tente criar a conta desta clínica e fazer a configuração da Kapso aqui dentro — conta, projeto, número e chave de API — e depois cole o token no campo logo abaixo. A Kapso protege o painel dela contra incorporação em outros sites e pode mostrar a área em branco; nesse caso, o botão “Abrir em janela” abre a Kapso por cima da MS, sem fechar esta tela."}
-            </p>
-          </div>
-        </div>
-        <div className="mt-4 flex flex-wrap gap-2">
-          <button type="button" className={btnPrimary} onClick={() => load("conta")}>
-            <UserRoundPlus size={16} aria-hidden /> Criar conta na Kapso aqui
-          </button>
-          <button type="button" className={btnGhost} onClick={() => load("painel")}>
-            <MessageCircle size={16} aria-hidden /> Já tenho conta — abrir meu painel
-          </button>
-          <button
-            type="button"
-            className={btnGhost}
-            disabled={!started}
-            onClick={() => {
-              setLoaded(false);
-              setReloadKey((k) => k + 1);
-            }}
-            aria-label="Recarregar a Kapso incorporada"
-          >
-            <RefreshCw size={16} aria-hidden /> Recarregar
-          </button>
-          <button
-            type="button"
-            className={btnGhost}
-            disabled={!started}
-            onClick={() => setExpanded((v) => !v)}
-            aria-label={expanded ? "Reduzir a área da Kapso" : "Ampliar a área da Kapso"}
-          >
-            {expanded ? <Minimize2 size={16} aria-hidden /> : <Maximize2 size={16} aria-hidden />}
-            {expanded ? "Reduzir" : "Ampliar"}
-          </button>
-          <button type="button" className={btnGhost} onClick={openPopup}>
-            <ExternalLink size={16} aria-hidden /> Abrir em janela
-          </button>
-        </div>
-      </div>
-
-      {started ? (
-        <div className={`relative w-full bg-[#0d0a18] ${expanded ? "h-[82vh]" : "h-[560px]"}`}>
-          {!loaded && (
-            <p className="absolute inset-x-0 top-4 z-10 text-center text-sm font-semibold text-[#cbbde6]">
-              Abrindo a Kapso…
-            </p>
-          )}
-          <iframe
-            key={`${view}-${reloadKey}`}
-            src={src}
-            title={
-              view === "conta"
-                ? "Kapso — criar a conta exclusiva desta clínica"
-                : "Kapso — painel da conta desta clínica"
-            }
-            className="h-full w-full border-0"
-            onLoad={() => setLoaded(true)}
-            allow="clipboard-write; fullscreen"
-            referrerPolicy="strict-origin-when-cross-origin"
-          />
-        </div>
-      ) : (
-        <div className="flex flex-col items-center gap-3 border-t border-dashed border-[var(--border)] bg-[var(--surface-2)]/50 px-5 py-10 text-center">
-          <Frame size={34} className="text-[var(--accent)]" aria-hidden />
-          <p className="max-w-md font-semibold text-[var(--text)]">
-            Ao tocar num dos botões acima, a Kapso tenta abrir aqui dentro desta área.
-          </p>
-          <p className="max-w-md text-sm text-[var(--dim)]">
-            Toque em <strong className="text-[var(--text)]">“Criar conta na Kapso aqui”</strong> para
-            começar. Se você já criou a conta, toque em{" "}
-            <strong className="text-[var(--text)]">“Já tenho conta — abrir meu painel”</strong>.
-            Se a área ficar em branco (a Kapso bloqueia a incorporação), use{" "}
-            <strong className="text-[var(--text)]">“Abrir em janela”</strong> logo acima — a MS
-            continua aberta atrás da janela.
-          </p>
-        </div>
-      )}
-
-      {started && (
-        <p className="border-t border-[var(--border)] px-5 py-3 text-sm leading-relaxed text-[var(--dim)]">
-          A Kapso protege o painel dela contra incorporação em outros sites. Se a área
-          acima ficar em branco ou mostrar um aviso, toque em{" "}
-          <strong className="text-[var(--text)]">“Abrir em janela”</strong>: a Kapso abre por
-          cima da MS, você cria a conta e faz toda a configuração lá — e a MS continua
-          aberta aqui atrás, com o campo do token logo abaixo. Prefere outra aba?{" "}
-          <a
-            href={src}
-            target="_blank"
-            rel="noreferrer"
-            className="font-bold text-[var(--accent)] underline"
-          >
-            Abrir a Kapso em outra aba
-          </a>
-          .
-        </p>
-      )}
-
-      {!connected && (
-        <div className="border-t border-[var(--border)] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="font-bold text-[var(--text)]">Seu progresso na Kapso</p>
-            <span className="text-sm font-bold text-[var(--accent)]">
-              {doneCount} de {KAPSO_STEPS.length} feitos
-            </span>
-          </div>
-          <div
-            className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={KAPSO_STEPS.length}
-            aria-valuenow={doneCount}
-            aria-label="Progresso da configuração na Kapso"
-          >
-            <div
-              className="h-full rounded-full ms-purple-gradient transition-all"
-              style={{ width: `${(doneCount / KAPSO_STEPS.length) * 100}%` }}
-            />
-          </div>
-          <ul className="mt-3 space-y-1.5">
-            {KAPSO_STEPS.map((label, i) => (
-              <li key={label}>
-                <label className="flex min-h-9 cursor-pointer items-center gap-3 rounded-xl px-2 py-1 font-semibold text-[var(--text)] hover:bg-[var(--surface-2)]">
-                  <input
-                    type="checkbox"
-                    className="h-5 w-5 shrink-0 accent-[#7c3aed]"
-                    checked={steps[i] ?? false}
-                    onChange={() => toggleStep(i)}
-                  />
-                  <span className={steps[i] ? "text-[var(--dim)] line-through" : ""}>
-                    {i + 1}. {label}
-                  </span>
-                </label>
-              </li>
-            ))}
-          </ul>
-          <p className="mt-2 text-sm text-[var(--dim)]">
-            Marque cada passo conforme concluir lá na Kapso — o progresso fica salvo neste aparelho.
-          </p>
-        </div>
-      )}
-    </section>
-  );
-}
-
-function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
-  const invalidate = usePanelInvalidate(clinicId);
+// Aba somente leitura para a clínica: quem conecta e vincula o número é
+// a equipe da MS, pela conta Kapso da MS. A clínica não cria conta, não
+// cola chave e não vê nenhum dado técnico da conexão.
+function WhatsAppTab({ panel }: { panel: Panel; clinicId: number }) {
   const clinic = panel.clinic;
   const connected = clinic.whatsappConnected;
-  const [token, setToken] = useState("");
-  const [number, setNumber] = useState(clinic.whatsappNumber ?? "");
-  const [showToken, setShowToken] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
-  const [error, setError] = useState("");
-  const [done, setDone] = useState("");
-
-  const connect = useMutation({
-    mutationFn: () =>
-      api.connectWhatsApp({
-        clinicId,
-        kapsoToken: token.trim(),
-        whatsappNumber: number.trim(),
-      }),
-    onSuccess: () => {
-      setToken("");
-      setEditing(false);
-      setError("");
-      setDone("WhatsApp conectado! A MS agora gerencia o atendimento automático desta clínica neste número.");
-      invalidate();
-    },
-    onError: (e) =>
-      setError(e instanceof Error ? e.message : "Não foi possível conectar. Confira o token e tente de novo."),
-  });
-  const disconnect = useMutation({
-    mutationFn: () => api.disconnectWhatsApp({ clinicId }),
-    onSuccess: () => {
-      setConfirmDisconnect(false);
-      setNumber("");
-      setDone("");
-      setError("");
-      invalidate();
-    },
-    onError: (e) =>
-      setError(e instanceof Error ? e.message : "Não foi possível desconectar agora."),
-  });
-
-  const showForm = !connected || editing;
-
   return (
     <div className="mx-auto max-w-3xl space-y-5">
       <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
@@ -2565,11 +2734,11 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
           </span>
           <div className="min-w-56 flex-1">
             <h3 className="font-display text-xl font-bold text-[var(--text)]">
-              {connected ? "WhatsApp conectado" : "Conectar o WhatsApp desta clínica"}
+              {connected ? "WhatsApp conectado" : "WhatsApp ainda não conectado"}
             </h3>
             <p className="mt-1 leading-relaxed text-[var(--dim)]">
-              Cada clínica/loja usa a <strong className="text-[var(--text)]">sua própria conta exclusiva da Kapso</strong>,
-              o seu próprio número e o seu próprio token. Nada é compartilhado entre as clínicas.
+              O número de WhatsApp desta clínica é conectado pela equipe da
+              MS. Você não precisa criar conta nem colar chave nenhuma.
             </p>
           </div>
           <span
@@ -2579,229 +2748,78 @@ function WhatsAppTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
                 : "bg-[#211a33] text-[#d8cdef] ring-1 ring-[#45356e]"
             }`}
           >
-            <span className={`h-2 w-2 rounded-full ${connected ? "bg-[#a678f5] shadow-[0_0_10px_rgba(167,120,245,0.9)]" : "bg-[#6b5b8f]"}`} aria-hidden />
+            <span
+              className={`h-2 w-2 rounded-full ${connected ? "bg-[#a678f5] shadow-[0_0_10px_rgba(167,120,245,0.9)]" : "bg-[#6b5b8f]"}`}
+              aria-hidden
+            />
             {connected ? "Conectado" : "Não conectado"}
           </span>
         </div>
 
-        {connected && !editing && (
-          <dl className="mt-5 grid gap-3 sm:grid-cols-3">
-            <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
-              <dt className="flex items-center gap-1.5 text-xs font-bold text-[var(--dim)]">
-                <Phone size={13} aria-hidden /> Número conectado
-              </dt>
-              <dd className="mt-1 font-bold text-[var(--text)]">
-                {clinic.whatsappNumber || "Número conectado na Kapso"}
-              </dd>
+        {connected ? (
+          <>
+            <dl className="mt-5 grid gap-3 sm:grid-cols-2">
+              <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                <dt className="flex items-center gap-1.5 text-xs font-bold text-[var(--dim)]">
+                  <Phone size={13} aria-hidden /> Número conectado
+                </dt>
+                <dd className="mt-1 font-bold text-[var(--text)]">
+                  {clinic.whatsappNumber || "Número conectado pela MS"}
+                  {clinic.kapsoNumberType === "sandbox"
+                    ? " · número de teste"
+                    : ""}
+                </dd>
+              </div>
+              <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                <dt className="text-xs font-bold text-[var(--dim)]">
+                  Conectado em
+                </dt>
+                <dd className="mt-1 font-bold text-[var(--text)]">
+                  {clinic.whatsappConnectedAt
+                    ? fmtDateTime(clinic.whatsappConnectedAt)
+                    : "—"}
+                </dd>
+              </div>
+            </dl>
+            <div className="mt-5 rounded-2xl bg-[var(--surface-2)] p-4">
+              <p className="flex items-start gap-2 font-semibold text-[var(--text)]">
+                <ShieldCheck
+                  size={18}
+                  className="mt-0.5 shrink-0 text-[var(--accent)]"
+                  aria-hidden
+                />
+                A MS gerencia o atendimento desta clínica neste número
+              </p>
+              <ul className="mt-2 list-disc space-y-1 pl-9 text-[var(--dim)]">
+                <li>
+                  Atendimento automático com os serviços, preços, horários,
+                  planos e regras cadastrados neste painel.
+                </li>
+                <li>
+                  Agenda, lembretes de 1 dia e de 1 hora antes, e retorno aos
+                  clientes inativos — somente dos pacientes desta clínica.
+                </li>
+                <li>
+                  Para trocar ou desconectar o número, fale com a equipe da
+                  MS.
+                </li>
+              </ul>
             </div>
-            <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
-              <dt className="flex items-center gap-1.5 text-xs font-bold text-[var(--dim)]">
-                <KeyRound size={13} aria-hidden /> Token da Kapso
-              </dt>
-              <dd className="mt-1 font-bold text-[var(--text)]">
-                {clinic.kapsoTokenPreview || "Guardado"}
-              </dd>
-            </div>
-            <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
-              <dt className="text-xs font-bold text-[var(--dim)]">Conectado em</dt>
-              <dd className="mt-1 font-bold text-[var(--text)]">
-                {clinic.whatsappConnectedAt ? fmtDateTime(clinic.whatsappConnectedAt) : "—"}
-              </dd>
-            </div>
-          </dl>
-        )}
-
-        {connected && !editing && (
+          </>
+        ) : (
           <div className="mt-5 rounded-2xl bg-[var(--surface-2)] p-4">
-            <p className="flex items-start gap-2 font-semibold text-[var(--text)]">
-              <ShieldCheck size={18} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden />
-              A MS gerencia tudo desta clínica, e só dela
+            <p className="font-semibold text-[var(--text)]">
+              A equipe da MS conecta o número para você
             </p>
-            <ul className="mt-2 list-disc space-y-1 pl-9 text-[var(--dim)]">
-              <li>Atendimento automático neste WhatsApp, com os serviços, preços, horários, planos e regras cadastrados neste painel.</li>
-              <li>Agenda, lembretes de 1 dia e de 1 hora antes, e retorno aos clientes inativos — somente dos pacientes desta clínica.</li>
-              <li>Pacientes, consultas, faturamento e configurações de outra clínica nunca aparecem, nunca são usados e nunca são alterados aqui.</li>
-            </ul>
-            <div className="mt-4 flex flex-wrap gap-2">
-              <button type="button" className={btnGhost} onClick={() => { setEditing(true); setDone(""); }}>
-                <KeyRound size={16} aria-hidden /> Trocar token / número
-              </button>
-              {confirmDisconnect ? (
-                <>
-                  <span className="inline-flex items-center font-semibold text-[var(--danger)]">
-                    Desconectar este WhatsApp?
-                  </span>
-                  <button type="button" className={btnDanger} disabled={disconnect.isPending} onClick={() => disconnect.mutate()}>
-                    Sim, desconectar
-                  </button>
-                  <button type="button" className={btnGhost} onClick={() => setConfirmDisconnect(false)}>
-                    Cancelar
-                  </button>
-                </>
-              ) : (
-                <button type="button" className="inline-flex items-center gap-2 rounded-xl px-3 py-2 font-semibold text-[var(--danger)]" onClick={() => setConfirmDisconnect(true)}>
-                  Desconectar WhatsApp
-                </button>
-              )}
-            </div>
+            <p className="mt-1 leading-relaxed text-[var(--dim)]">
+              Assim que o número desta clínica estiver conectado, ele aparece
+              aqui e o atendimento automático começa a funcionar. Enquanto
+              isso, deixe serviços, preços, horários e regras prontos neste
+              painel.
+            </p>
           </div>
         )}
       </section>
-
-      {connected && !editing && <KapsoEmbed clinicId={clinicId} connected />}
-
-      {showForm && (
-        <>
-          <KapsoEmbed clinicId={clinicId} connected={connected} />
-          <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
-            <h4 className="font-display text-lg font-bold text-[var(--text)]">Passo a passo — leva poucos minutos</h4>
-            <ol className="mt-4 space-y-4">
-              <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">1</span>
-                <div className="flex-1">
-                  <p className="font-bold text-[var(--text)]">Crie a sua conta exclusiva na Kapso</p>
-                  <p className="mt-0.5 text-[var(--dim)]">
-                    É a conta só desta clínica — não use a conta de outra clínica ou de outra loja.
-                    O cadastro é gratuito para começar e não pede cartão. Faça isso na área{" "}
-                    <strong className="text-[var(--text)]">“Kapso dentro da MS”</strong> aqui em cima —
-                    ou, se a Kapso bloquear a exibição incorporada, na janela que abre por cima da MS,
-                    sem fechar esta aba.
-                  </p>
-                  <a
-                    href={KAPSO_URL}
-                    target="_blank"
-                    rel="noreferrer"
-                    className={`${btnGhost} mt-2`}
-                  >
-                    Conhecer a Kapso <ExternalLink size={16} aria-hidden />
-                  </a>
-                  <p className="mt-1.5 text-sm text-[var(--dim)]">Página da Kapso sobre a API do WhatsApp — abre em outra aba, só para conhecer.</p>
-                </div>
-              </li>
-              <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">2</span>
-                <div>
-                  <p className="font-bold text-[var(--text)]">Conecte o seu número de WhatsApp lá na Kapso</p>
-                  <p className="mt-0.5 text-[var(--dim)]">
-                    Dentro da sua conta Kapso, crie o seu projeto e conecte o número desta clínica
-                    (em <em>Connected numbers → Connect new number</em>), seguindo a confirmação da Meta.
-                    Use somente o número desta clínica.
-                  </p>
-                </div>
-              </li>
-              <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">3</span>
-                <div>
-                  <p className="font-bold text-[var(--text)]">Crie a chave de API e copie o token</p>
-                  <p className="mt-0.5 text-[var(--dim)]">
-                    Ainda na Kapso, abra <em>Integrations → API keys</em>, crie uma chave para o seu projeto
-                    e copie o token. Guarde esse token como uma senha: ele é só desta clínica.
-                  </p>
-                </div>
-              </li>
-              <li className="flex gap-3">
-                <span className="font-display flex h-8 w-8 shrink-0 items-center justify-center rounded-full ms-purple-gradient font-extrabold text-white">4</span>
-                <div>
-                  <p className="font-bold text-[var(--text)]">Cole o token aqui embaixo para conectar</p>
-                  <p className="mt-0.5 text-[var(--dim)]">
-                    Ao conectar, a MS valida o token e o número direto na Kapso: o WhatsApp só
-                    aparece como conectado depois que a Kapso confirmar. Se o token estiver
-                    errado, nada é conectado e você vê o motivo aqui. O token fica guardado
-                    somente nesta clínica e nunca aparece inteiro — só os últimos 4 caracteres.
-                  </p>
-                </div>
-              </li>
-            </ol>
-          </section>
-
-          <form
-            className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!token.trim()) {
-                setError("Cole o token da Kapso para conectar o WhatsApp.");
-                return;
-              }
-              if (token.trim().length < 8) {
-                setError("Esse token parece incompleto. Copie o token inteiro da chave de API na Kapso.");
-                return;
-              }
-              setError("");
-              setDone("");
-              connect.mutate();
-            }}
-          >
-            <h4 className="font-display flex items-center gap-2 text-lg font-bold text-[var(--text)]">
-              <KeyRound size={20} className="text-[var(--accent)]" aria-hidden /> Token da sua Kapso
-            </h4>
-            <div className="mt-4 space-y-4">
-              <Field label="Número de WhatsApp que você conectou na Kapso">
-                <input
-                  {...FIELDS.connectWhatsApp.whatsappNumber}
-                  className={inputCls}
-                  value={number}
-                  onChange={(e) => setNumber(e.target.value)}
-                  placeholder="Ex.: (87) 90000-0000"
-                  autoComplete="tel"
-                />
-                <p className="mt-1.5 text-sm text-[var(--dim)]">
-                  A MS confere este número na sua conta da Kapso. Se a sua conta tiver um único
-                  número conectado, pode deixar em branco — a MS usa o número que a Kapso confirmar.
-                </p>
-              </Field>
-              <div>
-                <label className={labelCls} htmlFor="kapso-token">Token / chave de API da Kapso *</label>
-                <div className="flex gap-2">
-                  <input
-                    {...FIELDS.connectWhatsApp.kapsoToken}
-                    id="kapso-token"
-                    type={showToken ? "text" : "password"}
-                    className={inputCls}
-                    value={token}
-                    onChange={(e) => setToken(e.target.value)}
-                    placeholder="Cole aqui o token da chave de API"
-                    autoComplete="off"
-                  />
-                  <button
-                    type="button"
-                    className={btnGhost}
-                    onClick={() => setShowToken((v) => !v)}
-                    aria-label={showToken ? "Ocultar token" : "Mostrar token"}
-                  >
-                    {showToken ? <EyeOff size={17} aria-hidden /> : <Eye size={17} aria-hidden />}
-                    <span className="hidden sm:inline">{showToken ? "Ocultar" : "Mostrar"}</span>
-                  </button>
-                </div>
-                <p className="mt-1.5 flex items-start gap-1.5 text-sm text-[var(--dim)]">
-                  <ShieldCheck size={15} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden />
-                  Este token vale só para esta clínica. Outra clínica não vê, não usa e não recebe este token.
-                </p>
-              </div>
-            </div>
-            {error && <p role="alert" className="mt-3 rounded-xl bg-red-950/50 px-3 py-2 text-sm font-semibold text-[var(--danger)] ring-1 ring-red-500/30">{error}</p>}
-            <div className="mt-4 flex flex-wrap gap-2">
-              <button type="submit" className={btnPrimary} disabled={connect.isPending}>
-                <MessageCircle size={17} aria-hidden />
-                {connect.isPending ? "Validando na Kapso…" : connected ? "Salvar novo token e reconectar" : "Conectar WhatsApp"}
-              </button>
-              {editing && (
-                <button type="button" className={btnGhost} onClick={() => { setEditing(false); setToken(""); setError(""); }}>
-                  Cancelar
-                </button>
-              )}
-            </div>
-          </form>
-        </>
-      )}
-
-      {done && (
-        <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 font-bold text-[var(--accent)]" role="status">
-          {done}
-        </p>
-      )}
-      {error && !showForm && (
-        <p role="alert" className="rounded-xl bg-red-950/50 px-3 py-2 text-sm font-semibold text-[var(--danger)] ring-1 ring-red-500/30">{error}</p>
-      )}
     </div>
   );
 }
@@ -3520,8 +3538,9 @@ type View =
 // A sessão (quem entrou) e a tela atual ficam gravadas no aparelho, para
 // atualizar a página (F5) NÃO voltar para o login nem para a página de
 // vendas: a pessoa reabre exatamente onde estava — painel da clínica,
-// painel dos donos e a aba ativa do menu lateral. NENHUMA senha ou token
-// é gravado: só o tipo de tela, o id da clínica e o nome do dono. Só o
+// painel dos donos e a aba ativa do menu lateral. NENHUMA senha é
+// gravada: só o tipo de tela, o id da clínica, o nome do dono e a sessão
+// assinada curta das donas (12h), usada nas configurações da plataforma. Só o
 // botão Sair encerra a sessão; atualizar a página, nunca.
 const SESSION_KEY = "ms-session-v1";
 
@@ -3593,7 +3612,7 @@ function isValidView(v: unknown): v is View {
   return false;
 }
 
-type StoredSession = { view: View; adminName: string };
+type StoredSession = { view: View; adminName: string; adminToken: string };
 
 function loadStoredSession(): StoredSession | null {
   try {
@@ -3603,8 +3622,13 @@ function loadStoredSession(): StoredSession | null {
     if (typeof parsed !== "object" || parsed === null) return null;
     const view = (parsed as { view?: unknown }).view;
     const adminName = (parsed as { adminName?: unknown }).adminName;
+    const adminToken = (parsed as { adminToken?: unknown }).adminToken;
     if (!isValidView(view)) return null;
-    return { view, adminName: typeof adminName === "string" ? adminName : "" };
+    return {
+      view,
+      adminName: typeof adminName === "string" ? adminName : "",
+      adminToken: typeof adminToken === "string" ? adminToken : "",
+    };
   } catch {
     return null;
   }
@@ -3638,16 +3662,21 @@ export function App() {
   const [adminName, setAdminName] = useState<string>(
     () => initialSession?.adminName ?? "",
   );
+  const [adminToken, setAdminToken] = useState<string>(
+    () => initialSession?.adminToken ?? "",
+  );
+  const monthlyPriceCents = useMonthlyPriceCents();
 
   // Toda mudança de tela/nome é gravada na hora: F5 restaura igual.
   useEffect(() => {
-    saveStoredSession({ view, adminName });
-  }, [view, adminName]);
+    saveStoredSession({ view, adminName, adminToken });
+  }, [view, adminName, adminToken]);
 
   // Sair de verdade: apaga a sessão gravada e volta para o login.
   const endSessionToLogin = () => {
     clearStoredSession();
     setAdminName("");
+    setAdminToken("");
     setView({ kind: "auth", tab: "entrar" });
   };
   return (
@@ -3703,8 +3732,9 @@ export function App() {
         <AuthPage
           initialTab={view.tab}
           onClinicLogin={(id) => setView({ kind: "clinica", clinicId: id, from: "auth" })}
-          onAdminLogin={(name) => {
+          onAdminLogin={(name, token) => {
             setAdminName(name);
+            setAdminToken(token);
             setView({ kind: "admin" });
           }}
         />
@@ -3712,6 +3742,7 @@ export function App() {
       {view.kind === "admin" && (
         <SuperAdmin
           adminName={adminName}
+          adminToken={adminToken}
           onLogout={endSessionToLogin}
           onOpenClinic={(id) => setView({ kind: "clinica", clinicId: id, from: "admin" })}
         />
@@ -3743,7 +3774,7 @@ export function App() {
       )}
 
       <footer className="border-t border-[var(--border)] py-6 text-center text-sm text-[var(--dim)]">
-        MS — atendimento automático para clínicas · R$ 75/mês por clínica
+        MS — atendimento automático para clínicas · {brl(monthlyPriceCents)}/mês por clínica
       </footer>
     </div>
   );

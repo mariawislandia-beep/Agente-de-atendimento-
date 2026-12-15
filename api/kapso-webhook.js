@@ -3,8 +3,9 @@
 // POST /api/kapso-webhook?clinicId=<ID>
 // A Kapso chama este endereço a cada mensagem recebida no número da
 // clínica. O webhook é registrado automaticamente pela ação
-// connectWhatsApp (api/actions.js), com um segredo gerado e guardado
-// pela MS na clínica.
+// vínculo feito pela dona (bindClinicWhatsApp em api/actions.js), com
+// um segredo por clínica gerado e guardado pela MS. A resposta sai com
+// a chave única da conta Kapso da Maria + o phone_number_id da clínica.
 //
 // Segurança: a assinatura X-Webhook-Signature é HMAC-SHA256 (hex, sem
 // prefixo) do corpo bruto, com o segredo da clínica. Assinatura inválida
@@ -107,7 +108,7 @@ async function processItem(db, clinic, item, idempotencyKey) {
   }
 
   const sendResult = await _ms.sendKapsoText({
-    token: (clinic.kapsoApiToken || "").trim(),
+    token: _ms.kapsoTokenForClinic(db, clinic),
     phoneNumberId: clinic.kapsoPhoneNumberId || payloadPhoneNumberId,
     to: from ? _ms.digitsOnly(from) : "",
     recipient: from ? "" : bsuid,

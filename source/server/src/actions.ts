@@ -12,13 +12,14 @@
 //  - Super admin (donos da MS): listClinics, setClinicStatus,
 //    setClinicBilling — gerencia todas as clínicas
 //  - Painel da clínica: dashboard, serviços, planos, pacientes,
-//    agendamentos, faturamento, reativação, lembretes, configurações,
-//    conexão WhatsApp via Kapso (connectWhatsApp / disconnectWhatsApp)
+//    agendamentos, faturamento, reativação, lembretes, configurações e
+//    status do WhatsApp (somente leitura; quem vincula o número é a dona)
 //    e o teste do agente (testAgent), que responde SOMENTE com os dados
 //    gravados da clínica — regras, horários, serviços, preços e planos.
 //
-// Isolamento multi-loja: cada clínica é uma loja separada. O token Kapso,
-// o número de WhatsApp, os pacientes, a agenda, os serviços, os planos,
+// Isolamento multi-loja: cada clínica é uma loja separada. Todas conectam
+// pela conta Kapso única da MS; o vínculo do número, os pacientes, a
+// agenda, os serviços, os planos,
 // o faturamento, a reativação e os lembretes ficam gravados e são lidos
 // SEMPRE filtrados pelo clinic_id daquela loja. Depois de conectada, a MS
 // gerencia o painel inteiro e o WhatsApp automático somente daquela
@@ -55,6 +56,8 @@ const clinicShape = z.object({
   rules: z.string(),
   hoursJson: z.string(),
   whatsappConnected: z.boolean(),
+  whatsappStatus: z.string(),
+  kapsoNumberType: z.string(),
   whatsappNumber: z.string(),
   kapsoTokenPreview: z.string(),
   whatsappConnectedAt: z.string().nullable(),
@@ -63,7 +66,7 @@ const clinicShape = z.object({
 
 type ClinicRow = typeof schema.clinics.$inferSelect;
 
-function toClinic(row: ClinicRow): z.infer<typeof clinicShape> {
+function toClinic(row: ClinicRow, platformKapsoToken = ""): z.infer<typeof clinicShape> {
   return {
     id: row.id,
     name: row.name,
@@ -84,11 +87,14 @@ function toClinic(row: ClinicRow): z.infer<typeof clinicShape> {
     rules: row.rules,
     hoursJson: row.hoursJson,
     whatsappConnected:
-      row.whatsappStatus === "conectado" && row.kapsoApiToken.trim().length > 0,
+      row.whatsappStatus === "conectado" &&
+      (platformKapsoToken.trim() || row.kapsoApiToken.trim()).length > 0 &&
+      row.kapsoPhoneNumberId.trim().length > 0 &&
+      row.kapsoWebhookId.trim().length > 0,
+    whatsappStatus: row.whatsappStatus,
+    kapsoNumberType: row.kapsoNumberType,
     whatsappNumber: row.whatsappNumber,
-    kapsoTokenPreview: row.kapsoApiToken.trim()
-      ? `••••••••${row.kapsoApiToken.trim().slice(-4)}`
-      : "",
+    kapsoTokenPreview: "",
     whatsappConnectedAt: row.whatsappConnectedAt
       ? row.whatsappConnectedAt.toISOString()
       : null,
@@ -329,7 +335,369 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
   return diff === 0;
 }
 
+const DEFAULT_MONTHLY_PRICE_CENTS = 49990;
+const KAPSO_API = "https://api.kapso.ai";
+const MS_PUBLIC_URL = "https://ms-maria-wislandia.vercel.app";
+const KAPSO_SANDBOX_DIGITS = "56920403095";
+
+type PlatformSettingsRow = typeof schema.platformSettings.$inferSelect;
+type OwnerRow = typeof schema.owners.$inferSelect;
+
+async function loadPlatformSettings(ctx: Ctx): Promise<PlatformSettingsRow> {
+  const db = ctx.db<typeof schema>();
+  let rows = await db
+    .select()
+    .from(schema.platformSettings)
+    .where(eq(schema.platformSettings.id, 1))
+    .limit(1);
+  if (!rows[0]) {
+    await db.insert(schema.platformSettings).values({
+      id: 1,
+      monthlyPriceCents: DEFAULT_MONTHLY_PRICE_CENTS,
+      kapsoApiToken: "",
+      updatedAt: new Date(),
+    });
+    rows = await db
+      .select()
+      .from(schema.platformSettings)
+      .where(eq(schema.platformSettings.id, 1))
+      .limit(1);
+  }
+  let settings = rows[0]!;
+  if (!settings.kapsoApiToken.trim()) {
+    const clinics = await db.select().from(schema.clinics);
+    const migrated = clinics
+      .filter(
+        (c) => c.whatsappStatus === "conectado" && c.kapsoApiToken.trim(),
+      )
+      .sort((a, b) => {
+        if (a.id === 11) return -1;
+        if (b.id === 11) return 1;
+        return (
+          (a.whatsappConnectedAt?.getTime() ?? 0) -
+          (b.whatsappConnectedAt?.getTime() ?? 0)
+        );
+      })[0];
+    if (migrated) {
+      const token = migrated.kapsoApiToken.trim();
+      await db
+        .update(schema.platformSettings)
+        .set({
+          kapsoApiToken: token,
+          kapsoTokenUpdatedAt: migrated.whatsappConnectedAt ?? new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.platformSettings.id, 1));
+      for (const clinic of clinics) {
+        if (clinic.kapsoApiToken.trim() === token) {
+          await db
+            .update(schema.clinics)
+            .set({ kapsoApiToken: "" })
+            .where(eq(schema.clinics.id, clinic.id));
+        }
+      }
+      settings = {
+        ...settings,
+        kapsoApiToken: token,
+        kapsoTokenUpdatedAt: migrated.whatsappConnectedAt ?? new Date(),
+      };
+    }
+  }
+  return settings;
+}
+
+function platformSettingsView(settings: PlatformSettingsRow) {
+  const token = settings.kapsoApiToken.trim();
+  return {
+    monthlyPriceCents: settings.monthlyPriceCents,
+    kapsoConfigured: Boolean(token),
+    kapsoTokenPreview: token ? `••••••••${token.slice(-4)}` : "",
+    kapsoTokenUpdatedAt: settings.kapsoTokenUpdatedAt
+      ? settings.kapsoTokenUpdatedAt.toISOString()
+      : null,
+  };
+}
+
+function bytesToB64Url(bytes: Uint8Array): string {
+  return bytesToB64(bytes)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+function b64UrlToBytes(value: string): Uint8Array {
+  const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  return b64ToBytes(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+}
+async function ownerSessionSignature(
+  owner: OwnerRow,
+  payload: string,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(`${owner.passwordHash}|${owner.email}`),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(payload),
+  );
+  return bytesToB64Url(new Uint8Array(sig));
+}
+async function issueOwnerSession(owner: OwnerRow): Promise<string> {
+  const payload = bytesToB64Url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        ownerId: owner.id,
+        exp: Date.now() + 12 * 60 * 60 * 1000,
+      }),
+    ),
+  );
+  return `${payload}.${await ownerSessionSignature(owner, payload)}`;
+}
+async function requireOwnerSession(
+  ctx: Ctx,
+  token: string,
+): Promise<OwnerRow> {
+  const fail = () =>
+    new Error("Sua sessão de dona expirou. Saia e entre de novo para continuar.");
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) throw fail();
+  let data: { ownerId?: unknown; exp?: unknown };
+  try {
+    data = JSON.parse(new TextDecoder().decode(b64UrlToBytes(parts[0])));
+  } catch {
+    throw fail();
+  }
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.owners)
+    .where(eq(schema.owners.id, Number(data.ownerId)))
+    .limit(1);
+  const owner = rows[0];
+  if (!owner?.passwordHash || !(Number(data.exp) > Date.now())) throw fail();
+  const expected = await ownerSessionSignature(owner, parts[0]);
+  if (parts[1].length !== expected.length) throw fail();
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= parts[1].charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  if (diff !== 0) throw fail();
+  return owner;
+}
+
+type KapsoNumber = {
+  phoneNumberId: string;
+  display: string;
+  normalized: string;
+  sandbox: boolean;
+};
+function digitsOnly(v: string): string {
+  return v.replace(/\D/g, "");
+}
+async function kapsoFetch(
+  token: string,
+  path: string,
+  options: RequestInit = {},
+): Promise<Response> {
+  return fetch(`${KAPSO_API}${path}`, {
+    ...options,
+    headers: {
+      "X-API-Key": token,
+      Accept: "application/json",
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers ?? {}),
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+}
+function parseKapsoNumbers(body: unknown): KapsoNumber[] {
+  const raw =
+    body && typeof body === "object"
+      ? ((body as Record<string, unknown>).data ??
+        (body as Record<string, unknown>).phone_numbers ??
+        (body as Record<string, unknown>).items ??
+        (Array.isArray(body) ? body : []))
+      : [];
+  if (!Array.isArray(raw)) return [];
+  const out: KapsoNumber[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const phoneNumberId = String(
+      rec.phone_number_id ?? rec.whatsapp_phone_number_id ?? rec.id ?? "",
+    ).trim();
+    const display =
+      typeof rec.display_phone_number === "string"
+        ? rec.display_phone_number
+        : "";
+    const normalized =
+      typeof rec.display_phone_number_normalized === "string"
+        ? digitsOnly(rec.display_phone_number_normalized)
+        : digitsOnly(display);
+    const name = String(rec.name ?? rec.verified_name ?? rec.display_name ?? "");
+    const type = String(
+      rec.type ?? rec.kind ?? rec.number_type ?? rec.environment ?? "",
+    );
+    const sandbox =
+      rec.is_sandbox === true ||
+      rec.sandbox === true ||
+      /sandbox/i.test(`${type} ${name}`) ||
+      normalized === KAPSO_SANDBOX_DIGITS;
+    if (phoneNumberId || display) {
+      out.push({ phoneNumberId, display, normalized, sandbox });
+    }
+  }
+  return out;
+}
+async function fetchKapsoNumbers(token: string): Promise<KapsoNumber[]> {
+  let res: Response;
+  try {
+    res = await kapsoFetch(token, "/platform/v1/whatsapp/phone_numbers", {
+      method: "GET",
+    });
+  } catch {
+    throw new Error(
+      "Não foi possível falar com a Kapso agora. Confira sua conexão e tente de novo em instantes.",
+    );
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(
+      "A Kapso não reconheceu esta chave. Confira se você copiou a chave inteira criada em Integrate → API keys, no projeto Ms da sua conta, e tente de novo.",
+    );
+  }
+  if (!res.ok) {
+    throw new Error(
+      `A Kapso não confirmou agora (resposta ${res.status}). Tente de novo em instantes.`,
+    );
+  }
+  return parseKapsoNumbers(await res.json().catch(() => null));
+}
+function extractWebhookField(body: unknown, field: "id" | "secret_key"): string {
+  if (!body || typeof body !== "object") return "";
+  const rec = body as Record<string, any>;
+  const candidates = [
+    rec[field],
+    rec.data?.[field],
+    rec.webhook?.[field],
+    rec.data?.webhook?.[field],
+    rec.whatsapp_webhook?.[field],
+    rec.data?.whatsapp_webhook?.[field],
+  ];
+  for (const c of candidates) {
+    if (c != null && String(c).trim()) return String(c).trim();
+  }
+  return "";
+}
+async function registerKapsoWebhook(args: {
+  token: string;
+  phoneNumberId: string;
+  clinicId: number;
+  secret: string;
+}): Promise<{ webhookId: string; secret: string }> {
+  const url = `${MS_PUBLIC_URL}/api/kapso-webhook?clinicId=${args.clinicId}`;
+  const payload = {
+    kind: "kapso",
+    url,
+    secret_key: args.secret,
+    events: ["whatsapp.message.received"],
+    active: true,
+    buffer_enabled: false,
+    payload_version: "v2",
+  };
+  const base = `/platform/v1/whatsapp/phone_numbers/${encodeURIComponent(args.phoneNumberId)}/webhooks`;
+  try {
+    const listRes = await kapsoFetch(args.token, base, { method: "GET" });
+    if (listRes.ok) {
+      const listBody: any = await listRes.json().catch(() => null);
+      const items = listBody?.data ?? listBody?.webhooks ?? listBody?.items ?? [];
+      if (Array.isArray(items)) {
+        const ours = items.find((w: any) => w?.url === url);
+        const existingId = ours ? extractWebhookField(ours, "id") : "";
+        if (existingId) {
+          for (const method of ["PATCH", "PUT"]) {
+            const upd = await kapsoFetch(
+              args.token,
+              `${base}/${encodeURIComponent(existingId)}`,
+              { method, body: JSON.stringify({ whatsapp_webhook: payload }) },
+            );
+            if (upd.ok) {
+              const updBody = await upd.json().catch(() => null);
+              return {
+                webhookId: existingId,
+                secret: extractWebhookField(updBody, "secret_key") || args.secret,
+              };
+            }
+            if (upd.status !== 404 && upd.status !== 405) {
+              throw new Error(
+                `A Kapso não confirmou a atualização do webhook (resposta ${upd.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
+              );
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (e instanceof Error && /Kapso não confirmou/.test(e.message)) throw e;
+  }
+  const res = await kapsoFetch(args.token, base, {
+    method: "POST",
+    body: JSON.stringify({ whatsapp_webhook: payload }),
+  }).catch(() => null);
+  if (!res) {
+    throw new Error(
+      "Não foi possível falar com a Kapso agora para registrar o webhook. O WhatsApp continua não conectado — tente de novo em instantes.",
+    );
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(
+      `A Kapso aceitou a chave e o número, mas não confirmou o webhook (resposta ${res.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
+    );
+  }
+  const webhookId = extractWebhookField(body, "id");
+  if (!webhookId) {
+    throw new Error(
+      "A Kapso respondeu de um jeito inesperado ao registrar o webhook. O WhatsApp continua não conectado — tente de novo em instantes.",
+    );
+  }
+  return {
+    webhookId,
+    secret: extractWebhookField(body, "secret_key") || args.secret,
+  };
+}
+async function deleteKapsoWebhook(
+  token: string,
+  phoneNumberId: string,
+  webhookId: string,
+): Promise<void> {
+  if (!token || !phoneNumberId || !webhookId) return;
+  await kapsoFetch(
+    token,
+    `/platform/v1/whatsapp/phone_numbers/${encodeURIComponent(phoneNumberId)}/webhooks/${encodeURIComponent(webhookId)}`,
+    { method: "DELETE" },
+  ).catch(() => null);
+}
+function newWebhookSecret(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 export const Actions = {
+  getPublicConfig: defineAction({
+    description: "Configuração pública da MS (valor mensal atual).",
+    request: z.object({}),
+    response: z.object({ monthlyPriceCents: z.number() }),
+    async handler(ctx) {
+      const settings = await loadPlatformSettings(ctx);
+      return { monthlyPriceCents: settings.monthlyPriceCents };
+    },
+  }),
+
   // ---------------------------------------------------------- clínicas
   listClinics: defineAction({
     description: "Lista todas as clínicas do SaaS com contadores para o super admin.",
@@ -346,6 +714,7 @@ export const Actions = {
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
+      const settings = await loadPlatformSettings(ctx);
       const rows = await db
         .select()
         .from(schema.clinics)
@@ -365,7 +734,7 @@ export const Actions = {
           .from(schema.appointments)
           .where(eq(schema.appointments.clinicId, row.id));
         clinics.push({
-          ...toClinic(row),
+          ...toClinic(row, settings.kapsoApiToken),
           patientsActive: pats.filter((p) => p.status === "ativo").length,
           patientsTotal: pats.length,
           revenueCents: rev.reduce((s, r) => s + r.amountCents, 0),
@@ -396,6 +765,7 @@ export const Actions = {
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const settings = await loadPlatformSettings(ctx);
       const passwordHash = args.password ? await hashPassword(args.password) : "";
       const result = await db
         .insert(schema.clinics)
@@ -407,6 +777,7 @@ export const Actions = {
           specialty: args.specialty,
           city: args.city,
           websiteUrl: args.websiteUrl,
+          monthlyPriceCents: settings.monthlyPriceCents,
           passwordHash,
         })
         .returning({ id: schema.clinics.id });
@@ -442,6 +813,7 @@ export const Actions = {
         );
       }
       const passwordHash = await hashPassword(args.password);
+      const settings = await loadPlatformSettings(ctx);
       const result = await db
         .insert(schema.clinics)
         .values({
@@ -449,6 +821,7 @@ export const Actions = {
           ownerName: args.ownerName,
           email: args.email,
           phone: args.phone,
+          monthlyPriceCents: settings.monthlyPriceCents,
           passwordHash,
         })
         .returning({ id: schema.clinics.id });
@@ -552,189 +925,242 @@ export const Actions = {
     },
   }),
 
-  connectWhatsApp: defineAction({
-    description:
-      "Valida o token e o número da clínica na API da Kapso e só então conecta o WhatsApp dela.",
-    request: z.object({
-      clinicId: z.number().int().positive(),
-      kapsoToken: z
-        .string()
-        .trim()
-        .min(8, "Cole o token completo da Kapso (chave de API).")
-        .max(600),
-      whatsappNumber: z.string().trim().max(40).default(""),
+  getPlatformSettings: defineAction({
+    description: "Configurações da plataforma para as donas (valor mensal e estado da conta Kapso).",
+    request: z.object({ ownerSessionToken: z.string().max(2000) }),
+    response: z.object({
+      monthlyPriceCents: z.number(),
+      kapsoConfigured: z.boolean(),
+      kapsoTokenPreview: z.string(),
+      kapsoTokenUpdatedAt: z.string().nullable(),
     }),
-    response: okResponse,
-    async handler(ctx, args): Promise<OkResponse> {
-      const db = ctx.db<typeof schema>();
-      await loadClinic(ctx, args.clinicId);
-      // Conta exclusiva: o mesmo token ou o mesmo número não pode estar
-      // conectado em outra clínica/loja ao mesmo tempo.
-      const others = await db
-        .select()
-        .from(schema.clinics)
-        .where(eq(schema.clinics.whatsappStatus, "conectado"));
-      const tokenClash = others.find(
-        (c) => c.id !== args.clinicId && c.kapsoApiToken.trim() === args.kapsoToken,
-      );
-      if (tokenClash) {
-        throw new Error(
-          "Este token já está conectado em outra clínica. Cada clínica precisa da sua conta exclusiva na Kapso, com o seu próprio token.",
-        );
-      }
-      if (args.whatsappNumber.trim()) {
-        const numberClash = others.find(
-          (c) =>
-            c.id !== args.clinicId &&
-            c.whatsappNumber.trim() !== "" &&
-            c.whatsappNumber.trim() === args.whatsappNumber.trim(),
-        );
-        if (numberClash) {
-          throw new Error(
-            "Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.",
-          );
-        }
-      }
-
-      // Validação REAL na Kapso antes de marcar como conectado: a clínica
-      // só aparece como "conectado" depois que a API da Kapso confirma o
-      // token (chave de API do projeto) e o número conectado naquela conta.
-      // GET /platform/v1/whatsapp/phone_numbers com o header X-API-Key —
-      // token inválido responde 401; token válido lista os números do
-      // projeto, cada um com display_phone_number_normalized (só dígitos,
-      // com código do país).
-      const digitsOnly = (v: string) => v.replace(/\D/g, "");
-      let kapsoRes: Response;
-      try {
-        kapsoRes = await fetch(
-          "https://api.kapso.ai/platform/v1/whatsapp/phone_numbers",
-          {
-            method: "GET",
-            headers: {
-              "X-API-Key": args.kapsoToken,
-              Accept: "application/json",
-            },
-            signal: AbortSignal.timeout(15000),
-          },
-        );
-      } catch {
-        throw new Error(
-          "Não foi possível falar com a Kapso agora para validar o token. O WhatsApp continua não conectado — confira sua conexão e tente de novo em instantes.",
-        );
-      }
-      if (kapsoRes.status === 401 || kapsoRes.status === 403) {
-        throw new Error(
-          "Token inválido: a Kapso não reconheceu esta chave de API. O WhatsApp continua não conectado. Confira se você copiou o token inteiro da chave criada em Integrations → API keys, na conta exclusiva desta clínica, e tente de novo.",
-        );
-      }
-      if (!kapsoRes.ok) {
-        throw new Error(
-          `A Kapso não confirmou a conexão agora (resposta ${kapsoRes.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
-        );
-      }
-      let kapsoBody: unknown;
-      try {
-        kapsoBody = await kapsoRes.json();
-      } catch {
-        throw new Error(
-          "A Kapso respondeu de um jeito inesperado e não confirmou a conexão. O WhatsApp continua não conectado — tente de novo em instantes.",
-        );
-      }
-      const kapsoNumbers: Array<{
-        display: string;
-        normalized: string;
-      }> = [];
-      const rawList =
-        kapsoBody && typeof kapsoBody === "object"
-          ? (kapsoBody as { data?: unknown }).data
-          : undefined;
-      if (Array.isArray(rawList)) {
-        for (const item of rawList) {
-          if (!item || typeof item !== "object") continue;
-          const rec = item as Record<string, unknown>;
-          const normalized =
-            typeof rec.display_phone_number_normalized === "string"
-              ? digitsOnly(rec.display_phone_number_normalized)
-              : "";
-          const display =
-            typeof rec.display_phone_number === "string"
-              ? rec.display_phone_number
-              : "";
-          if (normalized || display) {
-            kapsoNumbers.push({ display, normalized: normalized || digitsOnly(display) });
-          }
-        }
-      }
-      if (kapsoNumbers.length === 0) {
-        throw new Error(
-          "O token foi aceito pela Kapso, mas ainda não há nenhum número de WhatsApp conectado nesta conta. Conecte primeiro o número desta clínica lá na Kapso (Connected numbers → Connect new number) e depois cole o token aqui de novo. O WhatsApp continua não conectado.",
-        );
-      }
-      // Confere o número: se a clínica informou o número, ele precisa ser
-      // um dos números que a Kapso listou para ESTE token. Se não informou,
-      // a MS adota o número confirmado pela Kapso (com mais de um número
-      // na conta, pede para informar qual é o desta clínica).
-      const typedDigits = digitsOnly(args.whatsappNumber);
-      let confirmedNumber = "";
-      if (typedDigits) {
-        const match = kapsoNumbers.find(
-          (n) =>
-            n.normalized === typedDigits ||
-            (typedDigits.length >= 8 && n.normalized.endsWith(typedDigits)) ||
-            (n.normalized.length >= 8 && typedDigits.endsWith(n.normalized)),
-        );
-        if (!match) {
-          throw new Error(
-            `Este número não aparece conectado na conta da Kapso deste token. A Kapso confirmou outro número nesta conta: ${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}. Confira o número conectado lá na Kapso e tente de novo — o WhatsApp continua não conectado.`,
-          );
-        }
-        confirmedNumber = match.display || args.whatsappNumber.trim();
-      } else if (kapsoNumbers.length === 1) {
-        const only = kapsoNumbers[0];
-        confirmedNumber = only ? only.display || only.normalized : "";
-      } else {
-        throw new Error(
-          `Esta conta da Kapso tem mais de um número conectado (${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}). Informe no campo o número que é desta clínica, para a MS conectar o número certo.`,
-        );
-      }
-      // O número confirmado pela Kapso também não pode ser o de outra clínica.
-      const confirmedDigits = digitsOnly(confirmedNumber);
-      if (confirmedDigits) {
-        const crossClash = others.find(
-          (c) =>
-            c.id !== args.clinicId &&
-            digitsOnly(c.whatsappNumber) !== "" &&
-            digitsOnly(c.whatsappNumber) === confirmedDigits,
-        );
-        if (crossClash) {
-          throw new Error(
-            "Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.",
-          );
-        }
-      }
-
-      // A Kapso confirmou o token e o número — só agora grava como conectado.
-      await db
-        .update(schema.clinics)
-        .set({
-          kapsoApiToken: args.kapsoToken,
-          whatsappStatus: "conectado",
-          whatsappNumber: confirmedNumber,
-          whatsappConnectedAt: new Date(),
-        })
-        .where(eq(schema.clinics.id, args.clinicId));
-      ctx.invalidateQueries();
-      return { ok: true };
+    async handler(ctx, args) {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      return platformSettingsView(await loadPlatformSettings(ctx));
     },
   }),
 
-  disconnectWhatsApp: defineAction({
-    description: "Desconecta o WhatsApp da clínica e apaga o token da Kapso guardado.",
-    request: z.object({ clinicId: z.number().int().positive() }),
+  setMonthlyPrice: defineAction({
+    description: "Altera o valor mensal padrão da MS (vendas e clínicas novas).",
+    request: z.object({
+      ownerSessionToken: z.string().max(2000),
+      monthlyPriceCents: z.number().int().min(0).max(10000000),
+    }),
+    response: z.object({
+      monthlyPriceCents: z.number(),
+      kapsoConfigured: z.boolean(),
+      kapsoTokenPreview: z.string(),
+      kapsoTokenUpdatedAt: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      const db = ctx.db<typeof schema>();
+      await loadPlatformSettings(ctx);
+      await db
+        .update(schema.platformSettings)
+        .set({
+          monthlyPriceCents: args.monthlyPriceCents,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.platformSettings.id, 1));
+      ctx.invalidateQueries();
+      return platformSettingsView(await loadPlatformSettings(ctx));
+    },
+  }),
+
+  setPlatformKapsoToken: defineAction({
+    description: "Salva a chave única da conta Kapso da MS, validando na Kapso.",
+    request: z.object({
+      ownerSessionToken: z.string().max(2000),
+      kapsoToken: z.string().trim().min(8).max(600),
+    }),
+    response: z.object({
+      monthlyPriceCents: z.number(),
+      kapsoConfigured: z.boolean(),
+      kapsoTokenPreview: z.string(),
+      kapsoTokenUpdatedAt: z.string().nullable(),
+      numbersCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      const numbers = await fetchKapsoNumbers(args.kapsoToken);
+      const db = ctx.db<typeof schema>();
+      const clinics = await db.select().from(schema.clinics);
+      const available = new Set(numbers.map((n) => n.phoneNumberId));
+      const missing = clinics.filter(
+        (c) =>
+          c.whatsappStatus === "conectado" &&
+          c.kapsoPhoneNumberId &&
+          !available.has(c.kapsoPhoneNumberId),
+      );
+      if (missing.length > 0) {
+        throw new Error(
+          `Esta chave não enxerga o número já vinculado a ${missing.map((c) => c.name).join(", ")}. A chave atual foi mantida para não derrubar a conexão. Confira se a chave é do projeto Ms da sua conta Kapso.`,
+        );
+      }
+      await loadPlatformSettings(ctx);
+      await db
+        .update(schema.platformSettings)
+        .set({
+          kapsoApiToken: args.kapsoToken,
+          kapsoTokenUpdatedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.platformSettings.id, 1));
+      for (const clinic of clinics) {
+        if (clinic.kapsoApiToken) {
+          await db
+            .update(schema.clinics)
+            .set({ kapsoApiToken: "" })
+            .where(eq(schema.clinics.id, clinic.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return {
+        ...platformSettingsView(await loadPlatformSettings(ctx)),
+        numbersCount: numbers.length,
+      };
+    },
+  }),
+
+  listPlatformKapsoNumbers: defineAction({
+    description: "Lista os números da conta Kapso da MS e o vínculo de cada um.",
+    request: z.object({ ownerSessionToken: z.string().max(2000) }),
+    response: z.object({
+      monthlyPriceCents: z.number(),
+      kapsoConfigured: z.boolean(),
+      kapsoTokenPreview: z.string(),
+      kapsoTokenUpdatedAt: z.string().nullable(),
+      numbers: z.array(
+        z.object({
+          phoneNumberId: z.string(),
+          display: z.string(),
+          normalized: z.string(),
+          sandbox: z.boolean(),
+          linkedClinicId: z.number().nullable(),
+          linkedClinicName: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      const settings = await loadPlatformSettings(ctx);
+      const view = platformSettingsView(settings);
+      if (!settings.kapsoApiToken.trim()) return { ...view, numbers: [] };
+      const numbers = await fetchKapsoNumbers(settings.kapsoApiToken.trim());
+      const db = ctx.db<typeof schema>();
+      const clinics = await db.select().from(schema.clinics);
+      return {
+        ...view,
+        numbers: numbers.map((n) => {
+          const linked = clinics.find(
+            (c) => c.kapsoPhoneNumberId === n.phoneNumberId,
+          );
+          return {
+            ...n,
+            linkedClinicId: linked ? linked.id : null,
+            linkedClinicName: linked ? linked.name : "",
+          };
+        }),
+      };
+    },
+  }),
+
+  bindClinicWhatsApp: defineAction({
+    description: "Vincula um número da conta Kapso da MS a uma clínica e registra o webhook.",
+    request: z.object({
+      ownerSessionToken: z.string().max(2000),
+      clinicId: z.number().int().positive(),
+      phoneNumberId: z.string().trim().min(1).max(200),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      whatsappNumber: z.string(),
+      kapsoNumberType: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      const clinic = await loadClinic(ctx, args.clinicId);
+      const settings = await loadPlatformSettings(ctx);
+      const token = settings.kapsoApiToken.trim();
+      if (!token) {
+        throw new Error(
+          "Primeiro salve a chave da conta Kapso da MS no painel das donas.",
+        );
+      }
+      const numbers = await fetchKapsoNumbers(token);
+      const chosen = numbers.find((n) => n.phoneNumberId === args.phoneNumberId);
+      if (!chosen) {
+        throw new Error(
+          "Este número não aparece na conta Kapso da MS. Atualize a lista de números e tente de novo.",
+        );
+      }
+      const db = ctx.db<typeof schema>();
+      const clinics = await db.select().from(schema.clinics);
+      const other = clinics.find(
+        (c) =>
+          c.id !== clinic.id &&
+          c.kapsoPhoneNumberId === chosen.phoneNumberId,
+      );
+      if (other) {
+        throw new Error(
+          `Este número já está vinculado a ${other.name}. Desvincule lá antes de usar nesta clínica.`,
+        );
+      }
+      const registered = await registerKapsoWebhook({
+        token,
+        phoneNumberId: chosen.phoneNumberId,
+        clinicId: clinic.id,
+        secret: clinic.kapsoWebhookSecret || newWebhookSecret(),
+      });
+      if (
+        clinic.kapsoPhoneNumberId &&
+        clinic.kapsoPhoneNumberId !== chosen.phoneNumberId &&
+        clinic.kapsoWebhookId
+      ) {
+        await deleteKapsoWebhook(
+          token,
+          clinic.kapsoPhoneNumberId,
+          clinic.kapsoWebhookId,
+        );
+      }
+      const kapsoNumberType = chosen.sandbox ? "sandbox" : "production";
+      const whatsappNumber = chosen.display || chosen.normalized;
+      await db
+        .update(schema.clinics)
+        .set({
+          kapsoApiToken: "",
+          whatsappStatus: "conectado",
+          whatsappNumber,
+          whatsappConnectedAt: new Date(),
+          kapsoPhoneNumberId: chosen.phoneNumberId,
+          kapsoNumberType,
+          kapsoWebhookId: registered.webhookId,
+          kapsoWebhookSecret: registered.secret,
+        })
+        .where(eq(schema.clinics.id, clinic.id));
+      ctx.invalidateQueries();
+      return { ok: true as const, whatsappNumber, kapsoNumberType };
+    },
+  }),
+
+  unbindClinicWhatsApp: defineAction({
+    description: "Desvincula o número de WhatsApp de uma clínica e apaga o webhook.",
+    request: z.object({
+      ownerSessionToken: z.string().max(2000),
+      clinicId: z.number().int().positive(),
+    }),
     response: okResponse,
     async handler(ctx, args): Promise<OkResponse> {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      const clinic = await loadClinic(ctx, args.clinicId);
+      const settings = await loadPlatformSettings(ctx);
+      await deleteKapsoWebhook(
+        settings.kapsoApiToken.trim() || clinic.kapsoApiToken.trim(),
+        clinic.kapsoPhoneNumberId,
+        clinic.kapsoWebhookId,
+      );
       const db = ctx.db<typeof schema>();
-      await loadClinic(ctx, args.clinicId);
       await db
         .update(schema.clinics)
         .set({
@@ -742,8 +1168,58 @@ export const Actions = {
           whatsappStatus: "nao_conectado",
           whatsappNumber: "",
           whatsappConnectedAt: null,
+          kapsoPhoneNumberId: "",
+          kapsoNumberType: "",
+          kapsoWebhookId: "",
+          kapsoWebhookSecret: "",
         })
-        .where(eq(schema.clinics.id, args.clinicId));
+        .where(eq(schema.clinics.id, clinic.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  connectWhatsApp: defineAction({
+    description: "Modelo antigo encerrado: a clínica não cola mais token.",
+    request: z.object({ clinicId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(): Promise<OkResponse> {
+      throw new Error(
+        "Agora o número de WhatsApp da clínica é conectado pela equipe da MS. Fale com a MS para conectar o seu número.",
+      );
+    },
+  }),
+
+  disconnectWhatsApp: defineAction({
+    description: "Desvincula o WhatsApp da clínica (somente donas).",
+    request: z.object({
+      ownerSessionToken: z.string().max(2000),
+      clinicId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkResponse> {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      const clinic = await loadClinic(ctx, args.clinicId);
+      const settings = await loadPlatformSettings(ctx);
+      await deleteKapsoWebhook(
+        settings.kapsoApiToken.trim() || clinic.kapsoApiToken.trim(),
+        clinic.kapsoPhoneNumberId,
+        clinic.kapsoWebhookId,
+      );
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.clinics)
+        .set({
+          kapsoApiToken: "",
+          whatsappStatus: "nao_conectado",
+          whatsappNumber: "",
+          whatsappConnectedAt: null,
+          kapsoPhoneNumberId: "",
+          kapsoNumberType: "",
+          kapsoWebhookId: "",
+          kapsoWebhookSecret: "",
+        })
+        .where(eq(schema.clinics.id, clinic.id));
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -914,6 +1390,7 @@ export const Actions = {
         name: z.string(),
         sharePercent: z.number(),
       }),
+      ownerSessionToken: z.string(),
     }),
     async handler(
       ctx,
@@ -921,6 +1398,7 @@ export const Actions = {
     ): Promise<{
       ok: true;
       owner: { id: number; name: string; sharePercent: number };
+      ownerSessionToken: string;
     }> {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.owners);
@@ -943,6 +1421,7 @@ export const Actions = {
           name: owner.name,
           sharePercent: owner.sharePercent,
         },
+        ownerSessionToken: await issueOwnerSession(owner),
       };
     },
   }),
@@ -965,6 +1444,7 @@ export const Actions = {
           sharePercent: z.number(),
         })
         .nullable(),
+      ownerSessionToken: z.string(),
     }),
     async handler(
       ctx,
@@ -974,6 +1454,7 @@ export const Actions = {
       kind: "dono" | "clinica";
       clinic: { id: number; name: string } | null;
       owner: { id: number; name: string; sharePercent: number } | null;
+      ownerSessionToken: string;
     }> {
       const db = ctx.db<typeof schema>();
       const email = args.email.trim().toLowerCase();
@@ -994,6 +1475,7 @@ export const Actions = {
               name: owner.name,
               sharePercent: owner.sharePercent,
             },
+            ownerSessionToken: await issueOwnerSession(owner),
           };
         }
       }
@@ -1036,6 +1518,7 @@ export const Actions = {
           kind: "clinica",
           clinic: { id: clinic.id, name: clinic.name },
           owner: null,
+          ownerSessionToken: "",
         };
       }
       throw new Error("E-mail ou senha incorretos. Confira e tente de novo.");
@@ -1048,7 +1531,13 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<OkResponse> {
       const db = ctx.db<typeof schema>();
-      await loadClinic(ctx, args.clinicId);
+      const clinic = await loadClinic(ctx, args.clinicId);
+      const settings = await loadPlatformSettings(ctx);
+      await deleteKapsoWebhook(
+        settings.kapsoApiToken.trim() || clinic.kapsoApiToken.trim(),
+        clinic.kapsoPhoneNumberId,
+        clinic.kapsoWebhookId,
+      );
       const w = eq(schema.services.clinicId, args.clinicId);
       await db.delete(schema.services).where(w);
       await db.delete(schema.clinicPlans).where(eq(schema.clinicPlans.clinicId, args.clinicId));
@@ -1146,6 +1635,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const clinic = await loadClinic(ctx, args.clinicId);
+      const settings = await loadPlatformSettings(ctx);
       await ensureReminders(ctx, args.clinicId);
 
       const services = await db
@@ -1189,7 +1679,7 @@ export const Actions = {
       const apptById = new Map(appointments.map((a) => [a.id, a]));
 
       return {
-        clinic: toClinic(clinic),
+        clinic: toClinic(clinic, settings.kapsoApiToken),
         services: services.map((s) => ({
           id: s.id,
           name: s.name,
@@ -1687,7 +2177,6 @@ export const Actions = {
     }),
     response: z.object({ message: z.string() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
       const clinic = await loadClinic(ctx, args.clinicId);
       const patient = await loadPatientInClinic(ctx, args.clinicId, args.patientId);
       const firstName = patient.name.split(" ")[0] ?? patient.name;

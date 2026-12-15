@@ -22,7 +22,7 @@ export const clinics = sqliteTable("clinics", {
     .notNull()
     .default("trial"),
   planName: text("plan_name").notNull().default("MS Mensal"),
-  monthlyPriceCents: integer("monthly_price_cents").notNull().default(7500),
+  monthlyPriceCents: integer("monthly_price_cents").notNull().default(49990),
   lifetime: integer("lifetime").notNull().default(0),
   // Stripe is connected later by decision of the owner; the integration
   // points live here so nothing needs reshaping when it is linked.
@@ -39,9 +39,14 @@ export const clinics = sqliteTable("clinics", {
   rules: text("rules").notNull().default(""),
   // JSON: [{day, open, close, closed}] for the 7 weekdays.
   hoursJson: text("hours_json").notNull().default("[]"),
-  // Conexão WhatsApp via Kapso — cada clínica usa a SUA conta exclusiva.
-  // O token é a chave de API que a clínica cria na Kapso e cola no painel.
+  // Conexão WhatsApp via conta Kapso única da MS: a clínica guarda só o
+  // vínculo do número. kapso_api_token é legado do modelo antigo e fica
+  // vazio; a chave da plataforma vive em platform_settings.
   kapsoApiToken: text("kapso_api_token").notNull().default(""),
+  kapsoPhoneNumberId: text("kapso_phone_number_id").notNull().default(""),
+  kapsoNumberType: text("kapso_number_type").notNull().default(""),
+  kapsoWebhookId: text("kapso_webhook_id").notNull().default(""),
+  kapsoWebhookSecret: text("kapso_webhook_secret").notNull().default(""),
   whatsappStatus: text("whatsapp_status", {
     enum: ["nao_conectado", "conectado"],
   })
@@ -52,6 +57,20 @@ export const clinics = sqliteTable("clinics", {
     mode: "timestamp_ms",
   }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Configurações da plataforma MS: valor mensal padrão e chave única da
+// conta Kapso da Maria. A chave nunca é devolvida inteira ao frontend.
+export const platformSettings = sqliteTable("platform_settings", {
+  id: integer("id").primaryKey(),
+  monthlyPriceCents: integer("monthly_price_cents").notNull().default(49990),
+  kapsoApiToken: text("kapso_api_token").notNull().default(""),
+  kapsoTokenUpdatedAt: integer("kapso_token_updated_at", {
+    mode: "timestamp_ms",
+  }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });

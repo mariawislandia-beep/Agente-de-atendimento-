@@ -11,7 +11,7 @@ CREATE TABLE clinics (
   website_url TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'trial',
   plan_name TEXT NOT NULL DEFAULT 'MS Mensal',
-  monthly_price_cents INTEGER NOT NULL DEFAULT 7500,
+  monthly_price_cents INTEGER NOT NULL DEFAULT 49990,
   lifetime INTEGER NOT NULL DEFAULT 0,
   stripe_status TEXT NOT NULL DEFAULT 'a_conectar',
   stripe_customer_id TEXT,
