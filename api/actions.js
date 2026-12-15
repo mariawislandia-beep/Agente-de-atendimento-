@@ -340,7 +340,13 @@ function toClinic(row) {
     knowledge: row.knowledge || "",
     rules: row.rules || "",
     hoursJson: row.hoursJson || "[]",
-    whatsappConnected: row.whatsappStatus === "conectado" && (row.kapsoApiToken || "").trim().length > 0,
+    whatsappConnected:
+      row.whatsappStatus === "conectado" &&
+      (row.kapsoApiToken || "").trim().length > 0 &&
+      Boolean(row.kapsoPhoneNumberId) &&
+      Boolean(row.kapsoWebhookId),
+    whatsappStatus: row.whatsappStatus || "nao_conectado",
+    kapsoNumberType: row.kapsoNumberType || "",
     whatsappNumber: row.whatsappNumber || "",
     kapsoTokenPreview: (row.kapsoApiToken || "").trim()
       ? `••••••••${row.kapsoApiToken.trim().slice(-4)}`
@@ -372,6 +378,12 @@ function newClinicDefaults() {
     whatsappStatus: "nao_conectado",
     whatsappNumber: "",
     whatsappConnectedAt: null,
+    kapsoPhoneNumberId: "",
+    kapsoNumberType: "",
+    kapsoWebhookId: "",
+    kapsoWebhookSecret: "",
+    whatsappConversations: {},
+    kapsoProcessedIds: [],
   };
 }
 function ensureReminders(db, clinicId) {
@@ -453,6 +465,302 @@ async function aiComplete(system, user) {
     }
   }
   return null;
+}
+
+
+// --- Kapso (WhatsApp) -----------------------------------------------------
+// Cada clínica tem a sua conta exclusiva na Kapso e cola o token dela na
+// MS. Ao conectar, a MS captura o phone_number_id, registra o webhook
+// desta clínica na Kapso (api/kapso-webhook.js recebe as mensagens) e só
+// marca "conectado" depois de token + número + webhook confirmados.
+// O número sandbox da Kapso é compartilhado (modo de teste): ele é aceito
+// explicitamente e não entra na regra de unicidade por número.
+// Token e segredo do webhook NUNCA aparecem em log.
+const KAPSO_API = "https://api.kapso.ai";
+const MS_PUBLIC_URL = "https://ms-maria-wislandia.vercel.app";
+const KAPSO_SANDBOX_DIGITS = "56920403095";
+
+function digitsOnly(v) {
+  return String(v || "").replace(/\D/g, "");
+}
+
+function redactKapso(text, secrets) {
+  let out = String(text || "");
+  for (const s of secrets || []) {
+    if (s) out = out.split(s).join("[redigido]");
+  }
+  return out.slice(0, 500);
+}
+
+async function kapsoFetch(token, path, options = {}) {
+  return fetch(`${KAPSO_API}${path}`, {
+    ...options,
+    headers: {
+      "X-API-Key": token,
+      Accept: "application/json",
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+}
+
+function parseKapsoNumbers(body) {
+  const rawList =
+    body && typeof body === "object"
+      ? body.data || body.phone_numbers || body.items || (Array.isArray(body) ? body : [])
+      : [];
+  const numbers = [];
+  if (!Array.isArray(rawList)) return numbers;
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const phoneNumberId = String(
+      item.phone_number_id || item.whatsapp_phone_number_id || item.id || "",
+    ).trim();
+    const display = typeof item.display_phone_number === "string" ? item.display_phone_number : "";
+    const normalized =
+      typeof item.display_phone_number_normalized === "string"
+        ? digitsOnly(item.display_phone_number_normalized)
+        : digitsOnly(display);
+    const name = String(item.name || item.verified_name || item.display_name || "");
+    const typeRaw = String(item.type || item.kind || item.number_type || item.environment || "");
+    const sandbox =
+      item.is_sandbox === true ||
+      item.sandbox === true ||
+      /sandbox/i.test(`${typeRaw} ${name}`) ||
+      normalized === KAPSO_SANDBOX_DIGITS;
+    if (phoneNumberId || display) {
+      numbers.push({ phoneNumberId, display, normalized, sandbox });
+    }
+  }
+  return numbers;
+}
+
+function newWebhookSecret() {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  return Buffer.from(bytes).toString("hex");
+}
+
+function kapsoWebhookUrl(clinicId) {
+  return `${MS_PUBLIC_URL}/api/kapso-webhook?clinicId=${clinicId}`;
+}
+
+function extractWebhookId(body) {
+  if (!body || typeof body !== "object") return "";
+  const candidates = [
+    body.id,
+    body.data && body.data.id,
+    body.webhook && body.webhook.id,
+    body.data && body.data.webhook && body.data.webhook.id,
+  ];
+  for (const c of candidates) {
+    if (c != null && String(c).trim()) return String(c).trim();
+  }
+  return "";
+}
+
+// Registra (ou atualiza) o webhook desta clínica na Kapso. Devolve o id do
+// webhook confirmado. Lança erro em português se a Kapso não confirmar.
+async function registerKapsoWebhook({ token, phoneNumberId, clinicId, secret }) {
+  const url = kapsoWebhookUrl(clinicId);
+  const payload = {
+    kind: "kapso",
+    url,
+    secret_key: secret,
+    events: ["whatsapp.message.received"],
+    active: true,
+    buffer_enabled: false,
+    payload_version: "v2",
+  };
+  const basePath = `/platform/v1/whatsapp/phone_numbers/${encodeURIComponent(phoneNumberId)}/webhooks`;
+  // Se já existir um webhook nosso para esta clínica, atualiza em vez de duplicar.
+  try {
+    const listRes = await kapsoFetch(token, basePath, { method: "GET" });
+    if (listRes.ok) {
+      const listBody = await listRes.json().catch(() => null);
+      const items =
+        listBody && typeof listBody === "object"
+          ? listBody.data || listBody.webhooks || listBody.items || []
+          : [];
+      if (Array.isArray(items)) {
+        const ours = items.find(
+          (w) => w && typeof w === "object" && typeof w.url === "string" && w.url === url,
+        );
+        const existingId = ours ? extractWebhookId(ours) : "";
+        if (existingId) {
+          for (const method of ["PATCH", "PUT"]) {
+            const updRes = await kapsoFetch(
+              token,
+              `${basePath}/${encodeURIComponent(existingId)}`,
+              { method, body: JSON.stringify(payload) },
+            );
+            if (updRes.ok) return existingId;
+            if (updRes.status !== 404 && updRes.status !== 405) {
+              const errText = await updRes.text().catch(() => "");
+              console.error(
+                "[MS Kapso] atualizar webhook falhou",
+                updRes.status,
+                redactKapso(errText, [token, secret]),
+              );
+              throw err(
+                `A Kapso não confirmou a atualização do webhook (resposta ${updRes.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
+              );
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (e instanceof Error && /Kapso não confirmou/.test(e.message)) throw e;
+    console.error("[MS Kapso] listar webhooks falhou:", e && e.message ? e.message : String(e));
+    // Segue para a criação; se já existir, a Kapso responde e tratamos abaixo.
+  }
+  let res;
+  try {
+    res = await kapsoFetch(token, basePath, { method: "POST", body: JSON.stringify(payload) });
+  } catch (e) {
+    console.error("[MS Kapso] criar webhook exceção:", e && e.message ? e.message : String(e));
+    throw err(
+      "Não foi possível falar com a Kapso agora para registrar o webhook. O WhatsApp continua não conectado — tente de novo em instantes.",
+    );
+  }
+  const bodyText = await res.text().catch(() => "");
+  if (!res.ok) {
+    console.error("[MS Kapso] criar webhook falhou", res.status, redactKapso(bodyText, [token, secret]));
+    throw err(
+      `A Kapso aceitou o token e o número, mas não confirmou o webhook (resposta ${res.status}). O WhatsApp continua não conectado — tente de novo em instantes.`,
+    );
+  }
+  let body = null;
+  try {
+    body = JSON.parse(bodyText);
+  } catch {
+    body = null;
+  }
+  const webhookId = extractWebhookId(body);
+  if (!webhookId) {
+    console.error("[MS Kapso] webhook criado sem id na resposta:", redactKapso(bodyText, [token, secret]));
+    throw err(
+      "A Kapso respondeu de um jeito inesperado ao registrar o webhook. O WhatsApp continua não conectado — tente de novo em instantes.",
+    );
+  }
+  return webhookId;
+}
+
+// Melhor esforço: apaga o webhook na Kapso antes de desconectar/excluir.
+// Nunca trava a operação se a Kapso falhar; só registra no log.
+async function deleteKapsoWebhook(clinic) {
+  const token = (clinic.kapsoApiToken || "").trim();
+  const phoneNumberId = clinic.kapsoPhoneNumberId || "";
+  const webhookId = clinic.kapsoWebhookId || "";
+  if (!token || !phoneNumberId || !webhookId) return;
+  try {
+    const res = await kapsoFetch(
+      token,
+      `/platform/v1/whatsapp/phone_numbers/${encodeURIComponent(phoneNumberId)}/webhooks/${encodeURIComponent(webhookId)}`,
+      { method: "DELETE" },
+    );
+    console.error("[MS Kapso] apagar webhook clínica", clinic.id, "status", res.status);
+  } catch (e) {
+    console.error(
+      "[MS Kapso] apagar webhook exceção clínica",
+      clinic.id,
+      e && e.message ? e.message : String(e),
+    );
+  }
+}
+
+// Envia texto pelo número da clínica. Devolve { ok, status } sem lançar;
+// quem chama registra o resultado. Nunca loga token.
+async function sendKapsoText({ token, phoneNumberId, to, recipient, text }) {
+  const payload = {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    type: "text",
+    text: { body: String(text || "").slice(0, 4000) },
+  };
+  if (to) payload.to = to;
+  else if (recipient) payload.recipient = recipient;
+  try {
+    const res = await kapsoFetch(
+      token,
+      `/meta/whatsapp/v24.0/${encodeURIComponent(phoneNumberId)}/messages`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    const bodyText = await res.text().catch(() => "");
+    if (!res.ok) {
+      console.error("[MS Kapso] envio falhou", res.status, redactKapso(bodyText, [token]));
+    }
+    return { ok: res.ok, status: res.status };
+  } catch (e) {
+    console.error("[MS Kapso] envio exceção:", e && e.message ? e.message : String(e));
+    return { ok: false, status: 0 };
+  }
+}
+
+// Resposta da agente: mesma lógica do testAgent, extraída para função
+// comum (o webhook da Kapso usa esta mesma função). Só informações do
+// painel, sem inventar; sem IA, responde com as regras do painel.
+async function agentReply(db, clinic, message, history) {
+  const clinicId = clinic.id;
+  const services = db.services.filter((s) => s.clinicId === clinicId && s.active === 1);
+  const plans = db.clinicPlans.filter((p) => p.clinicId === clinicId && p.active === 1);
+  const hist = Array.isArray(history) ? history.slice(-20) : [];
+  const servicesText =
+    services.length > 0
+      ? services.map((s) => `- ${s.name}: ${brl(s.priceCents)} (duração ${s.durationMin} min)${s.description ? ` — ${s.description}` : ""}`).join("\n")
+      : "Nenhum serviço cadastrado.";
+  const plansText =
+    plans.length > 0
+      ? plans.map((p) => `- ${p.name}: ${brl(p.priceCents)}${p.description ? ` — ${p.description}` : ""}`).join("\n")
+      : "Nenhum plano cadastrado.";
+  const historyText = hist.map((h) => `${h.role === "patient" ? "Paciente" : clinic.attendantName}: ${h.text}`).join("\n");
+  const system = `Você é ${clinic.attendantName}, a atendente virtual da clínica "${clinic.name}"${clinic.specialty ? ` (${clinic.specialty})` : ""}${clinic.city ? `, em ${clinic.city}` : ""}, atendendo um paciente no WhatsApp.
+
+REGRAS INEGOCIÁVEIS:
+- Use SOMENTE as informações abaixo. Nunca invente preços, horários, serviços, planos, endereços ou condições que não estejam aqui.
+- Se o paciente perguntar algo que não está nas informações, diga com educação que vai confirmar com a equipe da clínica e que retornam em seguida — não chute.
+- Cumpra sempre as regras definidas pelo dono da clínica.
+- Para agendar, ofereça ajuda e peça nome e preferência de dia/horário dentro do horário de funcionamento.
+- Seja acolhedora, breve e clara, em português do Brasil.
+
+HORÁRIO DE FUNCIONAMENTO: ${formatHours(clinic.hoursJson)}
+
+SERVIÇOS E PREÇOS:
+${servicesText}
+
+PLANOS DA CLÍNICA:
+${plansText}
+
+INFORMAÇÕES DA CLÍNICA (site oficial e painel):
+${clinic.knowledge || "Nenhuma informação adicional cadastrada."}
+
+REGRAS DEFINIDAS PELO DONO DA CLÍNICA:
+${clinic.rules || "Nenhuma regra adicional cadastrada."}
+
+CONTATO DA CLÍNICA: telefone/WhatsApp ${clinic.phone || "não informado"}, e-mail ${clinic.email || "não informado"}.
+
+Responda SOMENTE com um JSON {"reply": "..."}.`;
+  const ai = await aiComplete(system, `Conversa até aqui:\n${historyText || "(início da conversa)"}\n\nNova mensagem do paciente: ${message}`);
+  if (ai) return ai;
+  const lower = String(message || "").toLowerCase();
+  const service = services.find((s) => lower.includes(s.name.toLowerCase()));
+  if (service) {
+    return `Oi! ${service.name} custa ${brl(service.priceCents)} e dura cerca de ${service.durationMin} minutos${service.description ? ` — ${service.description}` : ""}. Quer que eu veja um horário para você?`;
+  }
+  if (/hor[aá]rio|funcion|abre|fecha|atende|s[aá]bado|domingo|segunda/.test(lower)) {
+    return `Oi! Nosso horário de funcionamento é: ${formatHours(clinic.hoursJson)} Quer que eu veja um horário para você?`;
+  }
+  if (/plano/.test(lower)) {
+    return plans.length > 0 ? `Oi! Estes são os nossos planos:\n${plansText} Quer saber mais sobre algum deles?` : "Oi! No momento não temos planos cadastrados. Posso ajudar com outra informação?";
+  }
+  if (/pre[çc]o|valor|quanto custa|quanto [ée]/.test(lower)) {
+    return services.length > 0 ? `Oi! Estes são os nossos serviços e preços:\n${servicesText} Qual deles você quer?` : "Oi! Ainda não temos serviços com preços cadastrados. Vou confirmar com a equipe e te retorno.";
+  }
+  if (/endere[çc]o|onde fica|local/.test(lower)) {
+    return `Oi! Você pode falar com a gente pelo telefone/WhatsApp ${clinic.phone || "informado no painel"} ou pelo e-mail ${clinic.email || "informado no painel"}.`;
+  }
+  return `Oi! Aqui é ${clinic.attendantName}, da ${clinic.name}. Vou confirmar essa informação com a equipe e já te retorno, tá bem? Enquanto isso, posso ajudar com horários, preços ou agendamento?`;
 }
 
 // --- ações ---------------------------------------------------------------
@@ -642,17 +950,9 @@ const Actions = {
       if (others.some((c) => (c.kapsoApiToken || "").trim() === kapsoToken)) {
         throw err("Este token já está conectado em outra clínica. Cada clínica precisa da sua conta exclusiva na Kapso, com o seu próprio token.");
       }
-      if (whatsappNumber && others.some((c) => (c.whatsappNumber || "").trim() !== "" && (c.whatsappNumber || "").trim() === whatsappNumber)) {
-        throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
-      }
-      const digitsOnly = (v) => String(v || "").replace(/\D/g, "");
       let kapsoRes;
       try {
-        kapsoRes = await fetch("https://api.kapso.ai/platform/v1/whatsapp/phone_numbers", {
-          method: "GET",
-          headers: { "X-API-Key": kapsoToken, Accept: "application/json" },
-          signal: AbortSignal.timeout(8000),
-        });
+        kapsoRes = await kapsoFetch(kapsoToken, "/platform/v1/whatsapp/phone_numbers", { method: "GET" });
       } catch {
         throw err("Não foi possível falar com a Kapso agora para validar o token. O WhatsApp continua não conectado — confira sua conexão e tente de novo em instantes.");
       }
@@ -668,56 +968,84 @@ const Actions = {
       } catch {
         throw err("A Kapso respondeu de um jeito inesperado e não confirmou a conexão. O WhatsApp continua não conectado — tente de novo em instantes.");
       }
-      const kapsoNumbers = [];
-      const rawList = kapsoBody && typeof kapsoBody === "object" ? kapsoBody.data : undefined;
-      if (Array.isArray(rawList)) {
-        for (const item of rawList) {
-          if (!item || typeof item !== "object") continue;
-          const normalized = typeof item.display_phone_number_normalized === "string" ? digitsOnly(item.display_phone_number_normalized) : "";
-          const display = typeof item.display_phone_number === "string" ? item.display_phone_number : "";
-          if (normalized || display) kapsoNumbers.push({ display, normalized: normalized || digitsOnly(display) });
-        }
-      }
+      const kapsoNumbers = parseKapsoNumbers(kapsoBody);
+      console.error(
+        "[MS Kapso] conectar clínica", clinicId,
+        "números na conta:", kapsoNumbers.length,
+        kapsoNumbers.map((n) => `${n.sandbox ? "sandbox" : "produção"}:${n.normalized || "sem-número"}:id=${n.phoneNumberId ? "sim" : "não"}`).join(","),
+      );
       if (kapsoNumbers.length === 0) {
-        throw err("O token foi aceito pela Kapso, mas ainda não há nenhum número de WhatsApp conectado nesta conta. Conecte primeiro o número desta clínica lá na Kapso (Connected numbers → Connect new number) e depois cole o token aqui de novo. O WhatsApp continua não conectado.");
+        throw err("O token foi aceito pela Kapso, mas ainda não há nenhum número de WhatsApp nesta conta — nem o número de teste (sandbox). Na Kapso, ative a sessão de teste em Phone numbers → Sandbox WhatsApp ou conecte o número desta clínica, e depois cole o token aqui de novo. O WhatsApp continua não conectado.");
       }
       const typedDigits = digitsOnly(whatsappNumber);
-      let confirmedNumber = "";
+      let chosen = null;
       if (typedDigits) {
-        const match = kapsoNumbers.find(
+        chosen = kapsoNumbers.find(
           (n) =>
             n.normalized === typedDigits ||
             (typedDigits.length >= 8 && n.normalized.endsWith(typedDigits)) ||
             (n.normalized.length >= 8 && typedDigits.endsWith(n.normalized)),
         );
-        if (!match) {
-          throw err(`Este número não aparece conectado na conta da Kapso deste token. A Kapso confirmou outro número nesta conta: ${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}. Confira o número conectado lá na Kapso e tente de novo — o WhatsApp continua não conectado.`);
+        if (!chosen) {
+          throw err(`Este número não aparece na conta da Kapso deste token. A Kapso confirmou nesta conta: ${kapsoNumbers.map((n) => `${n.display || n.normalized}${n.sandbox ? " (número de teste sandbox)" : ""}`).join(", ")}. Deixe o campo do número em branco para a MS usar o número confirmado pela Kapso — o WhatsApp continua não conectado.`);
         }
-        confirmedNumber = match.display || whatsappNumber;
-      } else if (kapsoNumbers.length === 1) {
-        confirmedNumber = kapsoNumbers[0].display || kapsoNumbers[0].normalized;
       } else {
-        throw err(`Esta conta da Kapso tem mais de um número conectado (${kapsoNumbers.map((n) => n.display || n.normalized).join(", ")}). Informe no campo o número que é desta clínica, para a MS conectar o número certo.`);
+        const production = kapsoNumbers.filter((n) => !n.sandbox);
+        if (production.length === 1) {
+          chosen = production[0];
+        } else if (production.length > 1) {
+          throw err(`Esta conta da Kapso tem mais de um número conectado (${production.map((n) => n.display || n.normalized).join(", ")}). Informe no campo o número que é desta clínica, para a MS conectar o número certo.`);
+        } else {
+          // Só o número de teste: aceito explicitamente como modo de teste.
+          chosen = kapsoNumbers[0];
+        }
       }
-      const confirmedDigits = digitsOnly(confirmedNumber);
-      if (confirmedDigits && others.some((c) => digitsOnly(c.whatsappNumber) !== "" && digitsOnly(c.whatsappNumber) === confirmedDigits)) {
-        throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
+      if (!chosen.phoneNumberId) {
+        throw err("A Kapso confirmou o número, mas não informou o identificador dele (phone_number_id), então a MS não consegue receber as mensagens. O WhatsApp continua não conectado — tente de novo em instantes.");
       }
+      if (!chosen.sandbox) {
+        // Unicidade em produção: phone_number_id e número, por clínica.
+        if (others.some((c) => (c.kapsoPhoneNumberId || "") !== "" && c.kapsoPhoneNumberId === chosen.phoneNumberId)) {
+          throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
+        }
+        if (chosen.normalized && others.some((c) => c.kapsoNumberType !== "sandbox" && digitsOnly(c.whatsappNumber) !== "" && digitsOnly(c.whatsappNumber) === chosen.normalized)) {
+          throw err("Este número de WhatsApp já está conectado em outra clínica. Cada clínica conecta somente o seu próprio número.");
+        }
+      }
+      // Registra o webhook na Kapso antes de marcar conectado. Se a Kapso
+      // não confirmar, nada é gravado (o erro desfaz a escrita).
+      const secret = clinic.kapsoWebhookSecret || newWebhookSecret();
+      const webhookId = await registerKapsoWebhook({
+        token: kapsoToken,
+        phoneNumberId: chosen.phoneNumberId,
+        clinicId,
+        secret,
+      });
       clinic.kapsoApiToken = kapsoToken;
       clinic.whatsappStatus = "conectado";
-      clinic.whatsappNumber = confirmedNumber;
+      clinic.whatsappNumber = chosen.display || chosen.normalized;
       clinic.whatsappConnectedAt = Date.now();
-      return { ok: true };
+      clinic.kapsoPhoneNumberId = chosen.phoneNumberId;
+      clinic.kapsoNumberType = chosen.sandbox ? "sandbox" : "production";
+      clinic.kapsoWebhookId = webhookId;
+      clinic.kapsoWebhookSecret = secret;
+      console.error("[MS Kapso] clínica", clinicId, "conectada em modo", clinic.kapsoNumberType);
+      return { ok: true, whatsappNumber: clinic.whatsappNumber, kapsoNumberType: clinic.kapsoNumberType };
     },
   },
 
   disconnectWhatsApp: {
     async handler(db, args) {
       const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+      await deleteKapsoWebhook(clinic);
       clinic.kapsoApiToken = "";
       clinic.whatsappStatus = "nao_conectado";
       clinic.whatsappNumber = "";
       clinic.whatsappConnectedAt = null;
+      clinic.kapsoPhoneNumberId = "";
+      clinic.kapsoNumberType = "";
+      clinic.kapsoWebhookId = "";
+      clinic.kapsoWebhookSecret = "";
       return { ok: true };
     },
   },
@@ -865,7 +1193,8 @@ const Actions = {
   deleteClinic: {
     async handler(db, args) {
       const clinicId = reqId(args.clinicId, "clínica");
-      findClinic(db, clinicId);
+      const clinic = findClinic(db, clinicId);
+      await deleteKapsoWebhook(clinic);
       for (const t of ["services", "clinicPlans", "patients", "appointments", "revenueEntries", "outreach", "reminders"]) {
         db[t] = db[t].filter((r) => r.clinicId !== clinicId);
       }
@@ -1208,67 +1537,30 @@ Actions.testAgent = {
   async handler(db, args) {
     const clinicId = reqId(args.clinicId, "clínica");
     const clinic = findClinic(db, clinicId);
-    const services = db.services.filter((s) => s.clinicId === clinicId && s.active === 1);
-    const plans = db.clinicPlans.filter((p) => p.clinicId === clinicId && p.active === 1);
     const history = Array.isArray(args.history) ? args.history.slice(-20) : [];
     const message = reqStr(args.message, { min: 1, max: 1000, label: "a mensagem" });
-    const servicesText =
-      services.length > 0
-        ? services.map((s) => `- ${s.name}: ${brl(s.priceCents)} (duração ${s.durationMin} min)${s.description ? ` — ${s.description}` : ""}`).join("\n")
-        : "Nenhum serviço cadastrado.";
-    const plansText =
-      plans.length > 0
-        ? plans.map((p) => `- ${p.name}: ${brl(p.priceCents)}${p.description ? ` — ${p.description}` : ""}`).join("\n")
-        : "Nenhum plano cadastrado.";
-    const historyText = history.map((h) => `${h.role === "patient" ? "Paciente" : clinic.attendantName}: ${h.text}`).join("\n");
-    const system = `Você é ${clinic.attendantName}, a atendente virtual da clínica "${clinic.name}"${clinic.specialty ? ` (${clinic.specialty})` : ""}${clinic.city ? `, em ${clinic.city}` : ""}, atendendo um paciente no WhatsApp.
+    const reply = await agentReply(db, clinic, message, history);
+    return { reply };
+  },
+};
 
-REGRAS INEGOCIÁVEIS:
-- Use SOMENTE as informações abaixo. Nunca invente preços, horários, serviços, planos, endereços ou condições que não estejam aqui.
-- Se o paciente perguntar algo que não está nas informações, diga com educação que vai confirmar com a equipe da clínica e que retornam em seguida — não chute.
-- Cumpra sempre as regras definidas pelo dono da clínica.
-- Para agendar, ofereça ajuda e peça nome e preferência de dia/horário dentro do horário de funcionamento.
-- Seja acolhedora, breve e clara, em português do Brasil.
 
-HORÁRIO DE FUNCIONAMENTO: ${formatHours(clinic.hoursJson)}
-
-SERVIÇOS E PREÇOS:
-${servicesText}
-
-PLANOS DA CLÍNICA:
-${plansText}
-
-INFORMAÇÕES DA CLÍNICA (site oficial e painel):
-${clinic.knowledge || "Nenhuma informação adicional cadastrada."}
-
-REGRAS DEFINIDAS PELO DONO DA CLÍNICA:
-${clinic.rules || "Nenhuma regra adicional cadastrada."}
-
-CONTATO DA CLÍNICA: telefone/WhatsApp ${clinic.phone || "não informado"}, e-mail ${clinic.email || "não informado"}.
-
-Responda SOMENTE com um JSON {"reply": "..."}.`;
-    const ai = await aiComplete(system, `Conversa até aqui:\n${historyText || "(início da conversa)"}\n\nNova mensagem do paciente: ${message}`);
-    if (ai) return { reply: ai };
-    // Sem chave de IA configurada: responde com as regras do painel, sem
-    // inventar nada — preço, horário, planos ou contato, conforme a pergunta.
-    const lower = message.toLowerCase();
-    const service = services.find((s) => lower.includes(s.name.toLowerCase()));
-    if (service) {
-      return { reply: `Oi! ${service.name} custa ${brl(service.priceCents)} e dura cerca de ${service.durationMin} minutos${service.description ? ` — ${service.description}` : ""}. Quer que eu veja um horário para você?` };
-    }
-    if (/hor[aá]rio|funcion|abre|fecha|atende|s[aá]bado|domingo|segunda/.test(lower)) {
-      return { reply: `Oi! Nosso horário de funcionamento é: ${formatHours(clinic.hoursJson)} Quer que eu veja um horário para você?` };
-    }
-    if (/plano/.test(lower)) {
-      return { reply: plans.length > 0 ? `Oi! Estes são os nossos planos:\n${plansText} Quer saber mais sobre algum deles?` : "Oi! No momento não temos planos cadastrados. Posso ajudar com outra informação?" };
-    }
-    if (/pre[çc]o|valor|quanto custa|quanto [ée]/.test(lower)) {
-      return { reply: services.length > 0 ? `Oi! Estes são os nossos serviços e preços:\n${servicesText} Qual deles você quer?` : "Oi! Ainda não temos serviços com preços cadastrados. Vou confirmar com a equipe e te retorno." };
-    }
-    if (/endere[çc]o|onde fica|local/.test(lower)) {
-      return { reply: `Oi! Você pode falar com a gente pelo telefone/WhatsApp ${clinic.phone || "informado no painel"} ou pelo e-mail ${clinic.email || "informado no painel"}.` };
-    }
-    return { reply: `Oi! Aqui é ${clinic.attendantName}, da ${clinic.name}. Vou confirmar essa informação com a equipe e já te retorno, tá bem? Enquanto isso, posso ajudar com horários, preços ou agendamento?` };
+// TEMPORÁRIO (teste sintético do webhook): só funciona com a variável
+// MS_TEST_SETUP_KEY definida no servidor; será removido após o teste.
+Actions.__kapsoSyntheticSetup = {
+  async handler(db, args) {
+    const key = process.env.MS_TEST_SETUP_KEY;
+    if (!key || String(args.setupKey || "") !== key) throw err("Ação desconhecida: __kapsoSyntheticSetup.");
+    const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+    clinic.kapsoApiToken = "token-invalido-teste-sintetico";
+    clinic.kapsoPhoneNumberId = String(args.phoneNumberId || "000000000000000");
+    clinic.kapsoNumberType = "sandbox";
+    clinic.kapsoWebhookId = "sintetico";
+    clinic.kapsoWebhookSecret = String(args.secret || "");
+    clinic.whatsappStatus = "conectado";
+    clinic.whatsappNumber = "+1 569 204 030 95";
+    clinic.whatsappConnectedAt = Date.now();
+    return { ok: true };
   },
 };
 
@@ -1318,3 +1610,6 @@ async function handleAction(req, res) {
 
 module.exports = handleAction;
 module.exports.default = handleAction;
+// Internos compartilhados com api/kapso-webhook.js (mesmo banco e mesma
+// lógica da agente; sem duplicar código).
+module.exports._ms = { readDb, withDb, agentReply, sendKapsoText, digitsOnly };
