@@ -552,6 +552,8 @@ function extractWebhookId(body) {
     body.data && body.data.id,
     body.webhook && body.webhook.id,
     body.data && body.data.webhook && body.data.webhook.id,
+    body.whatsapp_webhook && body.whatsapp_webhook.id,
+    body.data && body.data.whatsapp_webhook && body.data.whatsapp_webhook.id,
   ];
   for (const c of candidates) {
     if (c != null && String(c).trim()) return String(c).trim();
@@ -559,8 +561,30 @@ function extractWebhookId(body) {
   return "";
 }
 
-// Registra (ou atualiza) o webhook desta clínica na Kapso. Devolve o id do
-// webhook confirmado. Lança erro em português se a Kapso não confirmar.
+// A Kapso pode gerar o secret_key dela ao criar o webhook (kind kapso) e
+// devolvê-lo na resposta. Se vier um segredo na resposta, é ele que assina
+// as entregas — a MS guarda esse, não o que ela mesma gerou.
+function extractWebhookSecret(body) {
+  if (!body || typeof body !== "object") return "";
+  const candidates = [
+    body.secret_key,
+    body.data && body.data.secret_key,
+    body.webhook && body.webhook.secret_key,
+    body.data && body.data.webhook && body.data.webhook.secret_key,
+    body.whatsapp_webhook && body.whatsapp_webhook.secret_key,
+    body.data && body.data.whatsapp_webhook && body.data.whatsapp_webhook.secret_key,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return "";
+}
+
+// Registra (ou atualiza) o webhook desta clínica na Kapso. Devolve
+// { webhookId, secret } confirmados (o secret pode ser o gerado pela
+// Kapso e devolvido na resposta). Lança erro em português se a Kapso não
+// confirmar. O corpo vai embrulhado em { whatsapp_webhook: {...} } — sem
+// o embrulho a Kapso responde 400 missing_parameter: whatsapp_webhook.
 async function registerKapsoWebhook({ token, phoneNumberId, clinicId, secret }) {
   const url = kapsoWebhookUrl(clinicId);
   const payload = {
@@ -592,9 +616,12 @@ async function registerKapsoWebhook({ token, phoneNumberId, clinicId, secret }) 
             const updRes = await kapsoFetch(
               token,
               `${basePath}/${encodeURIComponent(existingId)}`,
-              { method, body: JSON.stringify(payload) },
+              { method, body: JSON.stringify({ whatsapp_webhook: payload }) },
             );
-            if (updRes.ok) return existingId;
+            if (updRes.ok) {
+              const updBody = await updRes.json().catch(() => null);
+              return { webhookId: existingId, secret: extractWebhookSecret(updBody) || secret };
+            }
             if (updRes.status !== 404 && updRes.status !== 405) {
               const errText = await updRes.text().catch(() => "");
               console.error(
@@ -617,7 +644,10 @@ async function registerKapsoWebhook({ token, phoneNumberId, clinicId, secret }) 
   }
   let res;
   try {
-    res = await kapsoFetch(token, basePath, { method: "POST", body: JSON.stringify(payload) });
+    res = await kapsoFetch(token, basePath, {
+      method: "POST",
+      body: JSON.stringify({ whatsapp_webhook: payload }),
+    });
   } catch (e) {
     console.error("[MS Kapso] criar webhook exceção:", e && e.message ? e.message : String(e));
     throw err(
@@ -644,7 +674,7 @@ async function registerKapsoWebhook({ token, phoneNumberId, clinicId, secret }) 
       "A Kapso respondeu de um jeito inesperado ao registrar o webhook. O WhatsApp continua não conectado — tente de novo em instantes.",
     );
   }
-  return webhookId;
+  return { webhookId, secret: extractWebhookSecret(body) || secret };
 }
 
 // Melhor esforço: apaga o webhook na Kapso antes de desconectar/excluir.
@@ -1015,12 +1045,13 @@ const Actions = {
       // Registra o webhook na Kapso antes de marcar conectado. Se a Kapso
       // não confirmar, nada é gravado (o erro desfaz a escrita).
       const secret = clinic.kapsoWebhookSecret || newWebhookSecret();
-      const webhookId = await registerKapsoWebhook({
+      const registered = await registerKapsoWebhook({
         token: kapsoToken,
         phoneNumberId: chosen.phoneNumberId,
         clinicId,
         secret,
       });
+      const webhookId = registered.webhookId;
       clinic.kapsoApiToken = kapsoToken;
       clinic.whatsappStatus = "conectado";
       clinic.whatsappNumber = chosen.display || chosen.normalized;
@@ -1028,7 +1059,7 @@ const Actions = {
       clinic.kapsoPhoneNumberId = chosen.phoneNumberId;
       clinic.kapsoNumberType = chosen.sandbox ? "sandbox" : "production";
       clinic.kapsoWebhookId = webhookId;
-      clinic.kapsoWebhookSecret = secret;
+      clinic.kapsoWebhookSecret = registered.secret;
       console.error("[MS Kapso] clínica", clinicId, "conectada em modo", clinic.kapsoNumberType);
       return { ok: true, whatsappNumber: clinic.whatsappNumber, kapsoNumberType: clinic.kapsoNumberType };
     },
