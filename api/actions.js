@@ -28,6 +28,39 @@ const crypto = require("node:crypto");
 
 const BLOB_API = "https://blob.vercel-storage.com";
 const DEFAULT_MONTHLY_PRICE_CENTS = 49990;
+// Teste grátis para clínicas novas (decisão da Maria, 2026-12-16):
+// 7 dias com acesso completo. Clínicas cadastradas antes disso não têm
+// trialEndsAt e nunca expiram por esta regra.
+const TRIAL_DAYS = 7;
+const TRIAL_MS = TRIAL_DAYS * 24 * 60 * 60 * 1000;
+function trialExpired(clinic) {
+  if (!clinic || clinic.lifetime === 1) return false;
+  if (clinic.status !== "trial") return false;
+  if (["active", "trialing", "past_due"].includes(clinic.stripeStatus)) return false;
+  return Boolean(clinic.trialEndsAt) && Date.now() > clinic.trialEndsAt;
+}
+function trialDaysLeft(clinic) {
+  if (!clinic || !clinic.trialEndsAt || clinic.status !== "trial") return null;
+  if (clinic.lifetime === 1) return null;
+  return Math.max(0, Math.ceil((clinic.trialEndsAt - Date.now()) / (24 * 60 * 60 * 1000)));
+}
+// Planos da MS (Maria, 2026-12-16): mensal sem compromisso usa o valor
+// padrão editável do painel; planos no cartão com compromisso têm valor
+// mensal fixo. Qualquer plano mantém o teste grátis de 7 dias no início.
+const PLAN_OPTIONS = [
+  { months: 1, monthlyPriceCents: null, commitment: false },
+  { months: 3, monthlyPriceCents: 47499, commitment: true },
+  { months: 6, monthlyPriceCents: 44999, commitment: true },
+  { months: 12, monthlyPriceCents: 42499, commitment: true },
+];
+function planOptions(db) {
+  return PLAN_OPTIONS.map((p) => ({
+    months: p.months,
+    monthlyPriceCents:
+      p.monthlyPriceCents ?? db.settings.monthlyPriceCents,
+    commitment: p.commitment,
+  }));
+}
 const DB_PATHNAME = "ms-db.json";
 
 const TABLE_NAMES = [
@@ -67,6 +100,8 @@ function emptyDb() {
       stripeWebhookId: "",
       stripeWebhookSecret: "",
       stripeProcessedEventIds: [],
+      // Preços Stripe dos planos com compromisso: { "3": priceId, ... }
+      stripePlanPriceIds: {},
     },
   };
   for (const t of TABLE_NAMES) {
@@ -139,6 +174,14 @@ function normalizeDb(raw) {
       db.settings.stripeProcessedEventIds = raw.settings.stripeProcessedEventIds
         .filter((id) => typeof id === "string" && id.trim())
         .slice(-500);
+    }
+    if (raw.settings.stripePlanPriceIds && typeof raw.settings.stripePlanPriceIds === "object") {
+      for (const m of ["3", "6", "12"]) {
+        const v = raw.settings.stripePlanPriceIds[m];
+        if (typeof v === "string" && v.trim()) {
+          db.settings.stripePlanPriceIds[m] = v.trim();
+        }
+      }
     }
   }
   // Migração do modelo antigo (token por clínica) para a conta Kapso
@@ -538,6 +581,12 @@ function toClinic(row, db) {
     city: row.city || "",
     websiteUrl: row.websiteUrl || "",
     status: row.status,
+    trialEndsAt: iso(row.trialEndsAt),
+    trialDaysLeft: trialDaysLeft(row),
+    trialExpired: trialExpired(row),
+    planMonths: row.planMonths ?? null,
+    planMonthlyPriceCents: row.planMonthlyPriceCents ?? null,
+    commitmentEndsAt: iso(row.commitmentEndsAt),
     planName: row.planName || "MS Mensal",
     monthlyPriceCents: row.monthlyPriceCents ?? DEFAULT_MONTHLY_PRICE_CENTS,
     lifetime: row.lifetime === 1,
@@ -578,6 +627,7 @@ function newClinicDefaults(db) {
     city: "",
     websiteUrl: "",
     status: "trial",
+    trialEndsAt: Date.now() + TRIAL_MS,
     planName: "MS Mensal",
     monthlyPriceCents:
       db && db.settings && Number.isInteger(db.settings.monthlyPriceCents)
@@ -1469,9 +1519,23 @@ function applyStripeEvent(db, event) {
   if (type === "checkout.session.completed") {
     if (obj.payment_status === "paid" || obj.payment_status === "no_payment_required") {
       markActive();
-      // A assinatura cobra o preço atual do painel: a mensalidade da
-      // clínica passa a ser esse valor.
-      clinic.monthlyPriceCents = db.settings.monthlyPriceCents;
+      // Registra o plano assinado (metadata do checkout): meses de
+      // compromisso, valor mensal do plano e fim do compromisso.
+      const meta = obj.metadata && typeof obj.metadata === "object" ? obj.metadata : {};
+      const planMonths = [1, 3, 6, 12].includes(Number(meta.planMonths))
+        ? Number(meta.planMonths)
+        : 1;
+      const planCents = Number(meta.planMonthlyPriceCents);
+      clinic.planMonths = planMonths;
+      clinic.planMonthlyPriceCents =
+        Number.isInteger(planCents) && planCents > 0
+          ? planCents
+          : db.settings.monthlyPriceCents;
+      clinic.monthlyPriceCents = clinic.planMonthlyPriceCents;
+      clinic.commitmentEndsAt =
+        planMonths > 1
+          ? Date.now() + planMonths * 30 * 24 * 60 * 60 * 1000
+          : null;
     } else if (!STRIPE_ACTIVE_STATUSES.includes(clinic.stripeStatus)) {
       clinic.stripeStatus = "incomplete";
     }
@@ -1673,7 +1737,11 @@ const Actions = {
   getPublicConfig: {
     read: true,
     async handler(db) {
-      return { monthlyPriceCents: db.settings.monthlyPriceCents };
+      return {
+        monthlyPriceCents: db.settings.monthlyPriceCents,
+        trialDays: TRIAL_DAYS,
+        plans: planOptions(db),
+      };
     },
   },
 
@@ -1912,21 +1980,45 @@ const Actions = {
             : "Esta clínica já tem uma assinatura ativa na MS.",
         );
       }
-      // Garante que o checkout cobra o valor ATUAL do painel, mesmo se a
-      // criação do novo preço falhou quando o valor foi alterado.
-      const warning = await syncStripePriceAfterMonthlyChange(db);
-      if (warning || !db.settings.stripePriceId) {
-        throw err(
-          "Não foi possível preparar a cobrança agora. Tente de novo em instantes ou fale com a equipe MS.",
+      // Plano escolhido pela clínica (1 = mensal sem compromisso, valor
+      // padrão editável; 3/6/12 = cartão com compromisso, valor fixo).
+      // Qualquer plano mantém o teste grátis de 7 dias no início.
+      const planMonths = [1, 3, 6, 12].includes(Number(args.planMonths))
+        ? Number(args.planMonths)
+        : 1;
+      const plan = planOptions(db).find((p) => p.months === planMonths);
+      let priceId = "";
+      if (planMonths === 1) {
+        // Garante que o checkout cobra o valor ATUAL do painel, mesmo se a
+        // criação do novo preço falhou quando o valor foi alterado.
+        const warning = await syncStripePriceAfterMonthlyChange(db);
+        if (warning || !db.settings.stripePriceId) {
+          throw err(
+            "Não foi possível preparar a cobrança agora. Tente de novo em instantes ou fale com a equipe MS.",
+          );
+        }
+        priceId = db.settings.stripePriceId;
+      } else {
+        const ensured = await ensureStripePrice(
+          key,
+          db.settings.stripeProductId,
+          db.settings.stripePlanPriceIds[String(planMonths)] || "",
+          plan.monthlyPriceCents,
         );
+        priceId = ensured.priceId;
+        db.settings.stripePlanPriceIds[String(planMonths)] = priceId;
       }
       const params = {
         mode: "subscription",
-        "line_items[0][price]": db.settings.stripePriceId,
+        "line_items[0][price]": priceId,
         "line_items[0][quantity]": 1,
         client_reference_id: String(clinic.id),
         "metadata[clinicId]": String(clinic.id),
+        "metadata[planMonths]": String(planMonths),
+        "metadata[planMonthlyPriceCents]": String(plan.monthlyPriceCents),
         "subscription_data[metadata][clinicId]": String(clinic.id),
+        "subscription_data[metadata][planMonths]": String(planMonths),
+        "subscription_data[metadata][planMonthlyPriceCents]": String(plan.monthlyPriceCents),
         success_url: `${MS_PUBLIC_URL}/?assinatura=sucesso`,
         cancel_url: `${MS_PUBLIC_URL}/?assinatura=cancelada`,
         locale: "pt-BR",
@@ -2611,6 +2703,12 @@ Actions.testAgent = {
     const clinic = findClinic(db, clinicId);
     const history = Array.isArray(args.history) ? args.history.slice(-20) : [];
     const message = reqStr(args.message, { min: 1, max: 1000, label: "a mensagem" });
+    if (trialExpired(clinic)) {
+      return {
+        reply:
+          "Seu teste grátis de 7 dias terminou e o atendimento automático está pausado. Para continuar, assine em Perfil → Assinatura.",
+      };
+    }
     const reply = await agentReply(db, clinic, message, history);
     return { reply };
   },
@@ -2674,5 +2772,6 @@ module.exports._ms = {
   kapsoTokenForClinic,
   platformStripeKey,
   applyStripeEvent,
+  trialExpired,
   dispatch,
 };

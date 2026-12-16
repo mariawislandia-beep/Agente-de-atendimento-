@@ -48,6 +48,12 @@ const clinicShape = z.object({
   city: z.string(),
   websiteUrl: z.string(),
   status: z.enum(["trial", "ativa", "bloqueada"]),
+  trialEndsAt: z.string().nullable(),
+  trialDaysLeft: z.number().nullable(),
+  trialExpired: z.boolean(),
+  planMonths: z.number().nullable(),
+  planMonthlyPriceCents: z.number().nullable(),
+  commitmentEndsAt: z.string().nullable(),
   planName: z.string(),
   monthlyPriceCents: z.number(),
   lifetime: z.boolean(),
@@ -88,6 +94,12 @@ function toClinic(
     city: row.city,
     websiteUrl: row.websiteUrl,
     status: row.status,
+    trialEndsAt: null,
+    trialDaysLeft: null,
+    trialExpired: false,
+    planMonths: null,
+    planMonthlyPriceCents: null,
+    commitmentEndsAt: null,
     planName: row.planName,
     monthlyPriceCents: row.monthlyPriceCents,
     lifetime: row.lifetime === 1,
@@ -1075,10 +1087,29 @@ export const Actions = {
   getPublicConfig: defineAction({
     description: "Configuração pública da MS (valor mensal atual).",
     request: z.object({}),
-    response: z.object({ monthlyPriceCents: z.number() }),
+    response: z.object({
+      monthlyPriceCents: z.number(),
+      trialDays: z.number(),
+      plans: z.array(
+        z.object({
+          months: z.number(),
+          monthlyPriceCents: z.number(),
+          commitment: z.boolean(),
+        }),
+      ),
+    }),
     async handler(ctx) {
       const settings = await loadPlatformSettings(ctx);
-      return { monthlyPriceCents: settings.monthlyPriceCents };
+      return {
+        monthlyPriceCents: settings.monthlyPriceCents,
+        trialDays: 7,
+        plans: [
+          { months: 1, monthlyPriceCents: settings.monthlyPriceCents, commitment: false },
+          { months: 3, monthlyPriceCents: 47499, commitment: true },
+          { months: 6, monthlyPriceCents: 44999, commitment: true },
+          { months: 12, monthlyPriceCents: 42499, commitment: true },
+        ],
+      };
     },
   }),
 
@@ -1416,7 +1447,10 @@ export const Actions = {
   createCheckoutSession: defineAction({
     description:
       "Cria a sessão de checkout de assinatura da clínica na Stripe.",
-    request: z.object({ clinicId: z.number().int().positive() }),
+    request: z.object({
+      clinicId: z.number().int().positive(),
+      planMonths: z.number().int().optional(),
+    }),
     response: z.object({ url: z.string() }),
     async handler(ctx, args) {
       const clinic = await loadClinic(ctx, args.clinicId);

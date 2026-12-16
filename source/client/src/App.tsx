@@ -97,6 +97,27 @@ function useMonthlyPriceCents(): number {
   return config.data?.monthlyPriceCents ?? DEFAULT_MONTHLY_PRICE_CENTS;
 }
 
+type PlanOption = { months: number; monthlyPriceCents: number; commitment: boolean };
+const DEFAULT_PLANS: PlanOption[] = [
+  { months: 1, monthlyPriceCents: DEFAULT_MONTHLY_PRICE_CENTS, commitment: false },
+  { months: 3, monthlyPriceCents: 47499, commitment: true },
+  { months: 6, monthlyPriceCents: 44999, commitment: true },
+  { months: 12, monthlyPriceCents: 42499, commitment: true },
+];
+function usePlans(): PlanOption[] {
+  const config = useQuery({
+    queryKey: ["public-config"],
+    queryFn: () => api.getPublicConfig({}),
+    staleTime: 60_000,
+  });
+  return config.data?.plans ?? DEFAULT_PLANS;
+}
+function planLabel(months: number): string {
+  if (months === 1) return "Mensal";
+  if (months === 12) return "1 ano";
+  return `${months} meses`;
+}
+
 function fmtDateBR(isoDate: string): string {
   if (!isoDate) return "—";
   const [y, m, d] = isoDate.slice(0, 10).split("-");
@@ -316,6 +337,7 @@ function SalesPage({
   onSignup: () => void;
 }) {
   const monthlyPriceCents = useMonthlyPriceCents();
+  const plans = usePlans();
   return (
     <div>
       {/* HERO */}
@@ -344,7 +366,7 @@ function SalesPage({
                 <p className="font-display text-4xl font-extrabold">
                   <span className="ms-price-text">{brl(monthlyPriceCents)}</span><span className="text-lg font-bold text-[#c4a3ff]">/mês</span>
                 </p>
-                <p className="text-sm text-[#cbbde6]">por clínica</p>
+                <p className="text-sm text-[#cbbde6]">por clínica · <strong className="text-white">7 dias grátis</strong> para começar</p>
               </div>
               <button
                 type="button"
@@ -468,7 +490,7 @@ function SalesPage({
               <p className="font-display mt-6 text-5xl font-extrabold">
                 <span className="ms-price-text">{brl(monthlyPriceCents)}</span><span className="text-xl font-bold text-[#c4a3ff]">/mês</span>
               </p>
-              <p className="text-sm text-[#cbbde6]">por clínica · cancele quando quiser</p>
+              <p className="text-sm text-[#cbbde6]">por clínica · <strong className="text-white">7 dias grátis</strong> · cancele quando quiser</p>
               <ul className="mx-auto mt-6 max-w-sm space-y-2.5 text-left text-[#e9ddff]/95">
                 {[
                   "Atendimento automático no WhatsApp, 24 horas",
@@ -502,6 +524,47 @@ function SalesPage({
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* PLANOS */}
+      <section className="mx-auto max-w-6xl px-4 pb-16">
+        <h2 className="font-display text-center text-2xl font-bold text-[var(--text)] md:text-3xl">
+          Planos para a sua clínica
+        </h2>
+        <p className="mt-2 text-center font-semibold text-[var(--accent)]">
+          7 dias grátis em qualquer plano
+        </p>
+        <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {plans.map((p) => (
+            <article
+              key={p.months}
+              className="ms-rise rounded-3xl bg-[var(--surface)] p-6 text-center ring-1 ring-[var(--border)]"
+            >
+              <p className="font-display text-sm font-bold uppercase tracking-wider text-[var(--dim)]">
+                {planLabel(p.months)}
+              </p>
+              <p className="font-display mt-3 text-3xl font-extrabold text-[var(--text)]">
+                {brl(p.monthlyPriceCents)}
+                <span className="text-base font-bold text-[var(--dim)]">/mês</span>
+              </p>
+              <p className="mt-2 text-sm text-[var(--dim)]">
+                {p.commitment
+                  ? `No cartão, compromisso de ${planLabel(p.months)}`
+                  : "Sem compromisso, cancele quando quiser"}
+              </p>
+              <p className="mt-3 inline-block rounded-full ms-purple-gradient px-3 py-1 text-xs font-bold text-white">
+                7 dias grátis
+              </p>
+              <button
+                type="button"
+                onClick={onSignup}
+                className="mt-5 block w-full rounded-2xl border border-[#a678f5]/60 px-4 py-2.5 font-display text-sm font-bold text-[var(--text)] transition hover:bg-[#7c3aed]/20"
+              >
+                Começar grátis
+              </button>
+            </article>
+          ))}
         </div>
       </section>
     </div>
@@ -601,7 +664,7 @@ function AuthPage({
         <p className="mt-1 text-sm text-[var(--dim)]">
           {tab === "entrar"
             ? "Um login só para clínicas e para os donos da MS."
-            : `Cadastre sua clínica e acesse o painel. ${brl(monthlyPriceCents)}/mês por clínica.`}
+            : `Cadastre sua clínica e comece com 7 dias grátis. Depois, ${brl(monthlyPriceCents)}/mês por clínica.`}
         </p>
       </div>
 
@@ -1550,7 +1613,11 @@ function SuperAdmin({
             </dl>
             <p className="mt-3 text-sm text-[var(--dim)]">
               Plano: <strong className="text-[var(--text)]">{c.planName}</strong>
-              {c.lifetime ? " · vitalícia" : ` · ${brl(c.monthlyPriceCents)}/mês`}
+              {c.lifetime
+                ? " · vitalícia"
+                : c.planMonths
+                  ? ` · ${planLabel(c.planMonths)} · ${brl(c.planMonthlyPriceCents ?? c.monthlyPriceCents)}/mês${c.commitmentEndsAt ? ` · compromisso até ${fmtDateBR(c.commitmentEndsAt)}` : ""}`
+                  : ` · ${brl(c.monthlyPriceCents)}/mês`}
             </p>
             <p className="mt-1 text-sm text-[var(--dim)]">
               Cobrança:{" "}
@@ -1731,6 +1798,31 @@ function Overview({
         </h2>
         <p className="mt-0.5 capitalize text-[var(--dim)]">{todayLabel}</p>
       </div>
+      {panel.clinic.trialExpired ? (
+        <section className="mb-5 rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--danger)]">
+          <h3 className="font-display text-lg font-bold text-[var(--text)]">
+            Seu teste grátis terminou
+          </h3>
+          <p className="mt-1 leading-relaxed text-[var(--dim)]">
+            O atendimento automático está pausado. Para continuar usando a MS,
+            assine em <strong className="text-[var(--text)]">Perfil → Assinatura</strong>.
+          </p>
+          <button type="button" className={`${btnPrimary} mt-4`} onClick={() => go("perfil")}>
+            Assinar agora <ArrowRight size={17} aria-hidden />
+          </button>
+        </section>
+      ) : panel.clinic.status === "trial" && panel.clinic.trialDaysLeft !== null ? (
+        <section className="mb-5 rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--accent)]">
+          <h3 className="font-display text-lg font-bold text-[var(--text)]">
+            Teste grátis: {panel.clinic.trialDaysLeft === 1 ? "falta 1 dia" : `faltam ${panel.clinic.trialDaysLeft} dias`}
+          </h3>
+          <p className="mt-1 leading-relaxed text-[var(--dim)]">
+            Você está usando a MS com acesso completo no teste grátis. Para
+            não pausar o atendimento, assine em{" "}
+            <strong className="text-[var(--text)]">Perfil → Assinatura</strong> antes do fim do teste.
+          </p>
+        </section>
+      ) : null}
       {!whatsappConnected ? (
         <section className="mb-5 rounded-3xl border-2 border-dashed border-[var(--accent)] bg-[var(--surface)] p-5">
           <div className="flex flex-wrap items-start gap-4">
@@ -3300,6 +3392,8 @@ function ProfileTab({
 }) {
   const c = panel.clinic;
   const currentMonthlyPriceCents = useMonthlyPriceCents();
+  const plans = usePlans();
+  const [selectedPlanMonths, setSelectedPlanMonths] = useState(1);
   const [checkoutError, setCheckoutError] = useState("");
   const [checkoutReturn] = useState(() => {
     if (typeof window === "undefined") return "";
@@ -3312,7 +3406,8 @@ function ProfileTab({
     return value ?? "";
   });
   const subscribe = useMutation({
-    mutationFn: () => api.createCheckoutSession({ clinicId: c.id }),
+    mutationFn: () =>
+      api.createCheckoutSession({ clinicId: c.id, planMonths: selectedPlanMonths }),
     onSuccess: (res) => {
       window.location.href = res.url;
     },
@@ -3401,9 +3496,13 @@ function ProfileTab({
               <strong className="text-[var(--text)]">
                 {stripeStatusLabel(c)}
               </strong>
-              {c.status === "trial" && c.stripeStatus !== "active"
-                ? " · você está no período de teste"
-                : ""}
+              {c.trialExpired
+                ? " · seu teste grátis terminou e o atendimento automático está pausado. Assine abaixo para continuar."
+                : c.status === "trial" && c.trialDaysLeft !== null && c.stripeStatus !== "active"
+                  ? ` · teste grátis: ${c.trialDaysLeft === 1 ? "falta 1 dia" : `faltam ${c.trialDaysLeft} dias`}`
+                  : c.status === "trial" && c.stripeStatus !== "active"
+                    ? " · você está no período de teste"
+                    : ""}
             </p>
             {checkoutReturn === "sucesso" && (
               <p role="status" className="mt-3 font-semibold text-[var(--accent)]">
@@ -3428,20 +3527,58 @@ function ProfileTab({
                 funcionando.
               </p>
             ) : c.stripeConfigured ? (
-              <button
-                type="button"
-                className={`${btnPrimary} mt-4`}
-                disabled={subscribe.isPending}
-                onClick={() => {
-                  setCheckoutError("");
-                  subscribe.mutate();
-                }}
-              >
-                <Wallet size={17} aria-hidden />
-                {subscribe.isPending
-                  ? "Abrindo pagamento seguro…"
-                  : `Assinar por ${brl(currentMonthlyPriceCents)}/mês`}
-              </button>
+              <>
+                <p className="mt-4 text-sm font-semibold text-[var(--text)]">
+                  Escolha o plano — 7 dias grátis em qualquer plano:
+                </p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Escolha o plano">
+                  {plans.map((p) => (
+                    <button
+                      key={p.months}
+                      type="button"
+                      role="radio"
+                      aria-checked={selectedPlanMonths === p.months}
+                      onClick={() => setSelectedPlanMonths(p.months)}
+                      className={`rounded-2xl px-4 py-3 text-left ring-1 transition ${selectedPlanMonths === p.months ? "bg-[var(--surface-2)] ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] ring-[var(--border)]"}`}
+                    >
+                      <span className="font-display block font-bold text-[var(--text)]">
+                        {planLabel(p.months)} · {brl(p.monthlyPriceCents)}/mês
+                      </span>
+                      <span className="text-sm text-[var(--dim)]">
+                        {p.commitment
+                          ? `No cartão, compromisso de ${planLabel(p.months)}`
+                          : "Sem compromisso"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {c.planMonths ? (
+                  <p className="mt-3 text-sm text-[var(--dim)]">
+                    Plano assinado:{" "}
+                    <strong className="text-[var(--text)]">
+                      {planLabel(c.planMonths)}
+                      {c.planMonthlyPriceCents ? ` · ${brl(c.planMonthlyPriceCents)}/mês` : ""}
+                    </strong>
+                    {c.commitmentEndsAt
+                      ? ` · compromisso até ${fmtDateBR(c.commitmentEndsAt)}`
+                      : ""}
+                  </p>
+                ) : null}
+                <button
+                  type="button"
+                  className={`${btnPrimary} mt-4`}
+                  disabled={subscribe.isPending}
+                  onClick={() => {
+                    setCheckoutError("");
+                    subscribe.mutate();
+                  }}
+                >
+                  <Wallet size={17} aria-hidden />
+                  {subscribe.isPending
+                    ? "Abrindo pagamento seguro…"
+                    : `Assinar plano ${planLabel(selectedPlanMonths)} por ${brl(plans.find((p) => p.months === selectedPlanMonths)?.monthlyPriceCents ?? currentMonthlyPriceCents)}/mês`}
+                </button>
+              </>
             ) : (
               <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-2 text-sm font-semibold text-[var(--dim)]">
                 A cobrança ainda não foi ativada. Fale com a equipe MS.

@@ -97,6 +97,13 @@ async function processItem(db, clinic, item, idempotencyKey) {
   const conv = clinic.whatsappConversations[contactKey] || { history: [], updatedAt: 0 };
   const history = Array.isArray(conv.history) ? conv.history : [];
 
+  // Teste grátis encerrado sem assinatura: a agente pausa e não responde
+  // (o paciente não recebe aviso de cobrança; a clínica vê o aviso no painel).
+  if (_ms.trialExpired && _ms.trialExpired(clinic)) {
+    console.error("[MS Kapso] teste grátis encerrado, agente pausada, clínica", clinic.id);
+    return;
+  }
+
   const text = extractText(message);
   let reply;
   if (text) {
