@@ -73,6 +73,7 @@ const TABLE_NAMES = [
   "revenueEntries",
   "outreach",
   "reminders",
+  "captacao",
 ];
 
 function emptyDb() {
@@ -615,6 +616,8 @@ function toClinic(row, db) {
     // A clínica nunca recebe nem vê a chave da conta Kapso da MS.
     kapsoTokenPreview: "",
     whatsappConnectedAt: iso(row.whatsappConnectedAt),
+    captacaoAtiva: row.captacaoAtiva === 1,
+    captacaoLimiteDia: row.captacaoLimiteDia ?? 20,
     createdAt: iso(row.createdAt),
   };
 }
@@ -2359,7 +2362,7 @@ const Actions = {
       const clinicId = reqId(args.clinicId, "clínica");
       const clinic = findClinic(db, clinicId);
       await deleteKapsoWebhook(db, clinic);
-      for (const t of ["services", "clinicPlans", "patients", "appointments", "revenueEntries", "outreach", "reminders"]) {
+      for (const t of ["services", "clinicPlans", "patients", "appointments", "revenueEntries", "outreach", "reminders", "captacao"]) {
         db[t] = db[t].filter((r) => r.clinicId !== clinicId);
       }
       db.clinics = db.clinics.filter((c) => c.id !== clinicId);
@@ -2395,6 +2398,16 @@ Actions.getClinicPanel = {
       appointments: appointments.map((a) => ({ id: a.id, patientId: a.patientId, patientName: patientName.get(a.patientId) || "Paciente removido", serviceId: a.serviceId ?? null, serviceName: a.serviceId != null ? serviceName.get(a.serviceId) || "" : "", startsAt: iso(a.startsAt), status: a.status, notes: a.notes || "" })),
       revenue: revenue.map((r) => ({ id: r.id, description: r.description, amountCents: r.amountCents, paidOn: r.paidOn || "", category: r.category || "" })),
       outreach: outreachRows.map((o) => ({ id: o.id, patientId: o.patientId, patientName: patientName.get(o.patientId) || "Paciente removido", message: o.message, status: o.status, createdAt: iso(o.createdAt) })),
+      captacao: [...(db.captacao || []).filter((c) => c.clinicId === clinicId)]
+        .sort((a, b) => b.id - a.id)
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          status: c.status,
+          lastContactAt: iso(c.lastContactAt),
+          createdAt: iso(c.createdAt),
+        })),
       reminders: reminderRows.map((r) => {
         const appt = apptById.get(r.appointmentId);
         return {
@@ -2645,6 +2658,217 @@ Actions.markReminderSent = {
   },
 };
 
+// --- captação / reativação de clientes ------------------------------------
+// A clínica importa contatos (nome + WhatsApp) de quem já foi paciente.
+// Proteções: só contatos importados pela clínica, limite de envios por
+// dia, primeiro contato só em horário comercial (seg–sex, 8h–18h,
+// America/Fortaleza), parar na hora se a pessoa pedir e nunca repetir
+// chamada para quem recusou (status nao_quer é definitivo).
+const CAPTACAO_STATUS = ["aguardando", "contatado", "respondeu", "agendou", "nao_quer"];
+function normalizePhoneBR(value) {
+  let d = digitsOnly(value);
+  if (d.startsWith("55") && d.length >= 12) d = d.slice(2);
+  if (d.length !== 10 && d.length !== 11) return null;
+  const ddd = d.slice(0, 2);
+  if (!/^[1-9][0-9]$/.test(ddd)) return null;
+  const rest = d.slice(2);
+  if (rest.length === 9 && !rest.startsWith("9")) return null;
+  return `+55${d}`;
+}
+function captacaoMessage(clinic, contact) {
+  const firstName = (contact.name || "").split(" ")[0] || contact.name;
+  return `Olá, ${firstName}! Aqui é ${clinic.attendantName || "Maria"}, da ${clinic.name}. Sentimos a sua falta por aqui — que tal marcar um retorno? Me diga um dia e horário que funcione para você e eu já deixo reservado. Se não quiser receber mensagens, é só responder PARAR.`;
+}
+function isBusinessHoursBR(now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Fortaleza",
+    weekday: "short",
+    hour: "numeric",
+    hour12: false,
+  }).formatToParts(now);
+  const weekday = parts.find((p) => p.type === "weekday")?.value;
+  const hour = Number(parts.find((p) => p.type === "hour")?.value);
+  return !["Sat", "Sun"].includes(weekday) && hour >= 8 && hour < 18;
+}
+function captacaoOnReply(db, clinic, fromPhone, text) {
+  const phone = normalizePhoneBR(fromPhone);
+  if (!phone || !Array.isArray(db.captacao)) return null;
+  const contact = db.captacao.find(
+    (c) => c.clinicId === clinic.id && c.phone === phone,
+  );
+  if (!contact) return null;
+  const t = String(text || "").trim().toLowerCase();
+  const optOut = /^(parar|pare|sair|stop|remover|não quero|nao quero|não me mande|nao me mande)\b/.test(t);
+  if (optOut) {
+    contact.status = "nao_quer";
+    return { optOut: true, contact };
+  }
+  if (contact.status === "contatado" || contact.status === "aguardando") {
+    contact.status = "respondeu";
+  }
+  return { optOut: false, contact };
+}
+
+Actions.importCaptacaoContacts = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    if (!Array.isArray(db.captacao)) db.captacao = [];
+    const text = reqStr(args.text, { min: 1, max: 20000, label: "a lista de contatos" });
+    let added = 0;
+    let skipped = 0;
+    const invalid = [];
+    for (const line of text.split(/\r?\n/)) {
+      const raw = line.trim();
+      if (!raw) continue;
+      const phoneMatch = raw.match(/(\+?\d[\d\s().-]{8,}\d)/);
+      const phone = phoneMatch ? normalizePhoneBR(phoneMatch[1]) : null;
+      if (!phone) {
+        invalid.push(raw.slice(0, 60));
+        continue;
+      }
+      const name =
+        raw
+          .replace(phoneMatch[1], "")
+          .replace(/[,;\t|–—()]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim() || "Paciente";
+      if (db.captacao.some((c) => c.clinicId === clinicId && c.phone === phone)) {
+        skipped += 1;
+        continue;
+      }
+      insertRow(db, "captacao", {
+        clinicId,
+        name: name.slice(0, 120),
+        phone,
+        status: "aguardando",
+        lastContactAt: null,
+      });
+      added += 1;
+    }
+    return { added, skipped, invalid: invalid.slice(0, 10) };
+  },
+};
+
+Actions.addCaptacaoContact = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    findClinic(db, clinicId);
+    if (!Array.isArray(db.captacao)) db.captacao = [];
+    const name = reqStr(args.name, { min: 1, max: 120, label: "o nome do contato" });
+    const phone = normalizePhoneBR(args.phone);
+    if (!phone) {
+      throw err("Número inválido. Use DDD + número, ex.: (88) 99999-9999.");
+    }
+    if (db.captacao.some((c) => c.clinicId === clinicId && c.phone === phone)) {
+      throw err("Este número já está na lista de captação.");
+    }
+    const row = insertRow(db, "captacao", {
+      clinicId,
+      name,
+      phone,
+      status: "aguardando",
+      lastContactAt: null,
+    });
+    return { id: row.id };
+  },
+};
+
+Actions.setCaptacaoConfig = {
+  async handler(db, args) {
+    const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+    if (typeof args.ativa === "boolean") clinic.captacaoAtiva = args.ativa ? 1 : 0;
+    if (args.limiteDia !== undefined) {
+      clinic.captacaoLimiteDia = reqInt(args.limiteDia, {
+        min: 1,
+        max: 200,
+        label: "o limite de envios por dia",
+      });
+    }
+    return { ok: true, ativa: clinic.captacaoAtiva === 1, limiteDia: clinic.captacaoLimiteDia ?? 20 };
+  },
+};
+
+Actions.setCaptacaoStatus = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const row = findInClinic(db, "captacao", clinicId, reqId(args.id, "contato"), "Contato não encontrado nesta clínica.");
+    row.status = reqEnum(args.status, CAPTACAO_STATUS, "status");
+    return { ok: true };
+  },
+};
+
+Actions.deleteCaptacaoContact = {
+  async handler(db, args) {
+    const clinicId = reqId(args.clinicId, "clínica");
+    const id = reqId(args.id, "contato");
+    findInClinic(db, "captacao", clinicId, id, "Contato não encontrado nesta clínica.");
+    db.captacao = db.captacao.filter((c) => !(c.id === id && c.clinicId === clinicId));
+    return { ok: true };
+  },
+};
+
+// Inicia as chamadas da captação respeitando todas as proteções.
+// simulate=true não envia nada: devolve quem seria chamado e a mensagem.
+Actions.runCaptacao = {
+  async handler(db, args) {
+    const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+    const simulate = args.simulate === true;
+    if (!Array.isArray(db.captacao)) db.captacao = [];
+    if (trialExpired(clinic)) {
+      throw err("Seu teste grátis terminou e o atendimento está pausado. Assine em Perfil → Assinatura para reativar.");
+    }
+    if (clinic.captacaoAtiva !== 1 && !simulate) {
+      return { sent: 0, reason: "pausada", detail: "As chamadas de captação estão pausadas. Ative para começar." };
+    }
+    if (!isBusinessHoursBR() && !simulate) {
+      return { sent: 0, reason: "fora_de_horario", detail: "O primeiro contato só é feito em horário comercial (segunda a sexta, das 8h às 18h)." };
+    }
+    const limite = clinic.captacaoLimiteDia ?? 20;
+    const todayKey = new Date().toLocaleDateString("en-CA", { timeZone: "America/Fortaleza" });
+    const sentToday = db.captacao.filter(
+      (c) =>
+        c.clinicId === clinic.id &&
+        c.lastContactAt &&
+        new Date(c.lastContactAt).toLocaleDateString("en-CA", { timeZone: "America/Fortaleza" }) === todayKey,
+    ).length;
+    const remaining = Math.max(0, limite - sentToday);
+    const queue = db.captacao
+      .filter((c) => c.clinicId === clinic.id && c.status === "aguardando")
+      .sort((a, b) => a.id - b.id)
+      .slice(0, remaining);
+    if (simulate) {
+      return {
+        simulate: true,
+        wouldSend: queue.length,
+        limiteDia: limite,
+        sentToday,
+        preview: queue.map((c) => ({ name: c.name, phone: c.phone, message: captacaoMessage(clinic, c) })),
+      };
+    }
+    const token = kapsoTokenForClinic(db, clinic);
+    if (!token || !clinic.kapsoPhoneNumberId) {
+      throw err("O WhatsApp desta clínica ainda não está conectado. A equipe da MS conecta o número para as chamadas começarem.");
+    }
+    let sent = 0;
+    for (const contact of queue) {
+      const res = await sendKapsoText({
+        token,
+        phoneNumberId: clinic.kapsoPhoneNumberId,
+        to: digitsOnly(contact.phone),
+        recipient: "",
+        text: captacaoMessage(clinic, contact),
+      });
+      if (res.ok) {
+        contact.status = "contatado";
+        contact.lastContactAt = Date.now();
+        sent += 1;
+      }
+    }
+    return { sent, limiteDia: limite, sentToday: sentToday + sent };
+  },
+};
+
 function stripHtml(html) {
   return String(html || "")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -2773,5 +2997,6 @@ module.exports._ms = {
   platformStripeKey,
   applyStripeEvent,
   trialExpired,
+  captacaoOnReply,
   dispatch,
 };

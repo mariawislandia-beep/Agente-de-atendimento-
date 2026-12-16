@@ -1720,6 +1720,7 @@ type PanelTab =
   | "catalogo"
   | "faturamento"
   | "reativacao"
+  | "captacao"
   | "lembretes"
   | "agente"
   | "config"
@@ -2827,6 +2828,255 @@ function OutreachTab({
 
 /* ------------------------------------------------------------ lembretes */
 
+const CAPTACAO_LABELS: Record<string, string> = {
+  aguardando: "Aguardando contato",
+  contatado: "Contatado",
+  respondeu: "Respondeu",
+  agendou: "Agendou",
+  nao_quer: "Não quer receber",
+};
+
+function CaptacaoTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
+  const invalidate = usePanelInvalidate(clinicId);
+  const c = panel.clinic;
+  const [listText, setListText] = useState("");
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [limite, setLimite] = useState(String(c.captacaoLimiteDia ?? 20));
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  const onErr = (e: unknown) =>
+    setError(e instanceof Error ? e.message : "Não foi possível concluir agora.");
+  const importList = useMutation({
+    mutationFn: () => api.importCaptacaoContacts({ clinicId, text: listText }),
+    onSuccess: (r) => {
+      setError("");
+      setListText("");
+      setMsg(
+        `${r.added} contato(s) importado(s)` +
+          (r.skipped ? `, ${r.skipped} já estava(m) na lista` : "") +
+          (r.invalid.length ? `. Linhas sem número válido: ${r.invalid.join(" · ")}` : "."),
+      );
+      invalidate();
+    },
+    onError: onErr,
+  });
+  const addOne = useMutation({
+    mutationFn: () => api.addCaptacaoContact({ clinicId, name, phone }),
+    onSuccess: () => {
+      setError("");
+      setName("");
+      setPhone("");
+      setMsg("Contato adicionado à captação.");
+      invalidate();
+    },
+    onError: onErr,
+  });
+  const config = useMutation({
+    mutationFn: (args: { ativa?: boolean; limiteDia?: number }) =>
+      api.setCaptacaoConfig({ clinicId, ...args }),
+    onSuccess: (r) => {
+      setError("");
+      setMsg(
+        r.ativa
+          ? `Chamadas de captação ativadas (até ${r.limiteDia} por dia, em horário comercial).`
+          : "Chamadas de captação pausadas.",
+      );
+      invalidate();
+    },
+    onError: onErr,
+  });
+  const run = useMutation({
+    mutationFn: () => api.runCaptacao({ clinicId }),
+    onSuccess: (r) => {
+      setError("");
+      setMsg(r.detail ?? `${r.sent} chamada(s) enviada(s) agora.`);
+      invalidate();
+    },
+    onError: onErr,
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteCaptacaoContact({ clinicId, id }),
+    onSuccess: () => invalidate(),
+    onError: onErr,
+  });
+  const setStatus = useMutation({
+    mutationFn: (args: { id: number; status: string }) =>
+      api.setCaptacaoStatus({ clinicId, ...args }),
+    onSuccess: () => invalidate(),
+    onError: onErr,
+  });
+  const counts = panel.captacao.reduce<Record<string, number>>((acc, x) => {
+    acc[x.status] = (acc[x.status] ?? 0) + 1;
+    return acc;
+  }, {});
+  return (
+    <div className="space-y-6">
+      <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
+        <h2 className="font-display text-xl font-extrabold text-[var(--text)]">
+          Captação de clientes
+        </h2>
+        <p className="mt-1 leading-relaxed text-[var(--dim)]">
+          Importe contatos de quem já foi paciente e não compareceu mais. A
+          agente chama pelo WhatsApp da clínica, conversa e agenda o retorno
+          nos dias e horários de funcionamento. Só contatos importados por
+          você, em horário comercial, com limite por dia — e para na hora se
+          a pessoa pedir para não receber mais.
+        </p>
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            className={c.captacaoAtiva ? btnGhost : btnPrimary}
+            disabled={config.isPending}
+            onClick={() => config.mutate({ ativa: !c.captacaoAtiva })}
+          >
+            {c.captacaoAtiva ? "Pausar chamadas" : "Iniciar chamadas"}
+          </button>
+          <button
+            type="button"
+            className={btnGhost}
+            disabled={run.isPending || !c.captacaoAtiva}
+            onClick={() => run.mutate()}
+          >
+            {run.isPending ? "Chamando…" : "Chamar agora"}
+          </button>
+          <label className="flex items-center gap-2 text-sm font-semibold text-[var(--dim)]">
+            Limite por dia
+            <input
+              className="w-20 rounded-xl bg-[var(--surface-2)] px-3 py-2 font-bold text-[var(--text)] ring-1 ring-[var(--border)]"
+              inputMode="numeric"
+              value={limite}
+              onChange={(e) => setLimite(e.target.value.replace(/\D/g, ""))}
+              onBlur={() => {
+                const n = Number(limite);
+                if (n >= 1 && n <= 200 && n !== c.captacaoLimiteDia) {
+                  config.mutate({ limiteDia: n });
+                }
+              }}
+            />
+          </label>
+          <span className="text-sm font-semibold text-[var(--dim)]">
+            {c.captacaoAtiva ? "Chamadas ativadas" : "Chamadas pausadas"} ·{" "}
+            {panel.captacao.length} contato(s)
+          </span>
+        </div>
+        {msg && (
+          <p role="status" className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-2 text-sm font-bold text-[var(--accent)]">
+            {msg}
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="mt-3 text-sm font-semibold text-[var(--danger)]">
+            {error}
+          </p>
+        )}
+      </section>
+
+      <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
+        <h3 className="font-display text-lg font-bold text-[var(--text)]">
+          Importar contatos
+        </h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          Cole a lista, um contato por linha: nome e WhatsApp com DDD.
+          Exemplo: Maria Silva, (88) 99999-9999
+        </p>
+        <textarea
+          className="mt-3 w-full rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-[var(--text)] ring-1 ring-[var(--border)]"
+          rows={5}
+          value={listText}
+          onChange={(e) => setListText(e.target.value)}
+          placeholder={"Maria Silva, (88) 99999-9999\nJoão Santos, (85) 98888-8888"}
+          aria-label="Lista de contatos para importar"
+        />
+        <button
+          type="button"
+          className={`${btnPrimary} mt-3`}
+          disabled={importList.isPending || !listText.trim()}
+          onClick={() => importList.mutate()}
+        >
+          {importList.isPending ? "Importando…" : "Importar lista"}
+        </button>
+        <div className="mt-5 grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
+          <input
+            className="rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-[var(--text)] ring-1 ring-[var(--border)]"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Nome do contato"
+            aria-label="Nome do contato"
+          />
+          <input
+            className="rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-[var(--text)] ring-1 ring-[var(--border)]"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            placeholder="WhatsApp com DDD"
+            aria-label="WhatsApp do contato"
+          />
+          <button
+            type="button"
+            className={btnGhost}
+            disabled={addOne.isPending || !name.trim() || !phone.trim()}
+            onClick={() => addOne.mutate()}
+          >
+            Adicionar
+          </button>
+        </div>
+      </section>
+
+      <section className="rounded-3xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
+        <h3 className="font-display text-lg font-bold text-[var(--text)]">
+          Contatos da captação
+        </h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {Object.entries(CAPTACAO_LABELS)
+            .map(([k, label]) => `${label}: ${counts[k] ?? 0}`)
+            .join(" · ")}
+        </p>
+        <div className="mt-4 space-y-2">
+          {panel.captacao.map((x) => (
+            <div
+              key={x.id}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--surface-2)] px-4 py-3"
+            >
+              <div>
+                <p className="font-bold text-[var(--text)]">{x.name}</p>
+                <p className="text-sm text-[var(--dim)]">
+                  {x.phone} · {CAPTACAO_LABELS[x.status] ?? x.status}
+                  {x.lastContactAt ? ` · chamado em ${fmtDateBR(x.lastContactAt)}` : ""}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {x.status !== "agendou" && x.status !== "nao_quer" && (
+                  <button
+                    type="button"
+                    className={btnGhost}
+                    onClick={() => setStatus.mutate({ id: x.id, status: "agendou" })}
+                  >
+                    Marcou agendou
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="inline-flex items-center rounded-xl px-2 py-2 font-semibold text-[var(--danger)]"
+                  onClick={() => remove.mutate(x.id)}
+                  aria-label={`Excluir ${x.name}`}
+                >
+                  Excluir
+                </button>
+              </div>
+            </div>
+          ))}
+          {panel.captacao.length === 0 && (
+            <EmptyNote>
+              Nenhum contato de captação ainda. Importe a lista de quem já foi
+              paciente para a agente chamar de volta.
+            </EmptyNote>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function RemindersTab({ panel, clinicId }: { panel: Panel; clinicId: number }) {
   const invalidate = usePanelInvalidate(clinicId);
   const mark = useMutation({
@@ -3759,6 +4009,7 @@ function ClinicPanel({
       items: [
         { key: "pacientes", label: "Pacientes", icon: Users },
         { key: "reativacao", label: "Reativação", icon: UserRoundPlus },
+        { key: "captacao", label: "Captação", icon: UserRoundPlus },
       ],
     },
     {
@@ -3942,6 +4193,7 @@ function ClinicPanel({
               {tab === "reativacao" && (
                 <OutreachTab panel={data} clinicId={clinicId} focusPatientId={focusPatient} />
               )}
+              {tab === "captacao" && <CaptacaoTab panel={data} clinicId={clinicId} />}
               {tab === "lembretes" && <RemindersTab panel={data} clinicId={clinicId} />}
               {tab === "agente" && <AgentTab panel={data} clinicId={clinicId} />}
               {tab === "config" && <SettingsTab panel={data} clinicId={clinicId} />}
@@ -3982,6 +4234,7 @@ const PANEL_TABS: readonly PanelTab[] = [
   "catalogo",
   "faturamento",
   "reativacao",
+  "captacao",
   "lembretes",
   "agente",
   "config",

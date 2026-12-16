@@ -105,8 +105,15 @@ async function processItem(db, clinic, item, idempotencyKey) {
   }
 
   const text = extractText(message);
+  // Captação: resposta atualiza o status do contato; pedido para parar
+  // encerra na hora (nunca chama de novo) com uma confirmação curta.
+  const captacao = text && _ms.captacaoOnReply
+    ? _ms.captacaoOnReply(db, clinic, from, text)
+    : null;
   let reply;
-  if (text) {
+  if (captacao && captacao.optOut) {
+    reply = `Entendido! Você não receberá mais mensagens da ${clinic.name}. Obrigada pelo retorno.`;
+  } else if (text) {
     reply = await _ms.agentReply(db, clinic, text.slice(0, 1000), history);
   } else if (message.type === "audio") {
     reply = `Oi! Aqui é ${clinic.attendantName || "Maria"}, da ${clinic.name}. Recebi seu áudio, mas não consegui ouvir agora. Pode me escrever, por favor?`;

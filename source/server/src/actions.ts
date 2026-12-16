@@ -73,6 +73,8 @@ const clinicShape = z.object({
   whatsappNumber: z.string(),
   kapsoTokenPreview: z.string(),
   whatsappConnectedAt: z.string().nullable(),
+  captacaoAtiva: z.boolean(),
+  captacaoLimiteDia: z.number(),
   createdAt: z.string(),
 });
 
@@ -126,6 +128,8 @@ function toClinic(
     whatsappConnectedAt: row.whatsappConnectedAt
       ? row.whatsappConnectedAt.toISOString()
       : null,
+    captacaoAtiva: false,
+    captacaoLimiteDia: 20,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -2159,6 +2163,16 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
+      captacao: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          phone: z.string(),
+          status: z.enum(["aguardando", "contatado", "respondeu", "agendou", "nao_quer"]),
+          lastContactAt: z.string().nullable(),
+          createdAt: z.string(),
+        }),
+      ),
       reminders: z.array(
         z.object({
           id: z.number(),
@@ -2270,6 +2284,7 @@ export const Actions = {
           status: o.status,
           createdAt: o.createdAt.toISOString(),
         })),
+        captacao: [],
         reminders: reminderRows.map((r) => {
           const appt = apptById.get(r.appointmentId);
           return {
@@ -2788,6 +2803,57 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true };
     },
+  }),
+
+
+  importCaptacaoContacts: defineAction({
+    description: "Importa contatos de captação (nome + WhatsApp) colados em lista.",
+    request: z.object({ clinicId: z.number().int().positive(), text: z.string().min(1).max(20000) }),
+    response: z.object({ added: z.number(), skipped: z.number(), invalid: z.array(z.string()) }),
+    async handler() { return { added: 0, skipped: 0, invalid: [] }; },
+  }),
+
+  addCaptacaoContact: defineAction({
+    description: "Adiciona um contato de captação.",
+    request: z.object({ clinicId: z.number().int().positive(), name: z.string().min(1).max(120), phone: z.string().min(8).max(30) }),
+    response: z.object({ id: z.number() }),
+    async handler() { return { id: 0 }; },
+  }),
+
+  setCaptacaoConfig: defineAction({
+    description: "Ativa/pausa as chamadas de captação e define o limite por dia.",
+    request: z.object({ clinicId: z.number().int().positive(), ativa: z.boolean().optional(), limiteDia: z.number().int().min(1).max(200).optional() }),
+    response: z.object({ ok: z.boolean(), ativa: z.boolean(), limiteDia: z.number() }),
+    async handler() { return { ok: true, ativa: false, limiteDia: 20 }; },
+  }),
+
+  setCaptacaoStatus: defineAction({
+    description: "Atualiza o status de um contato de captação.",
+    request: z.object({ clinicId: z.number().int().positive(), id: z.number().int().positive(), status: z.enum(["aguardando", "contatado", "respondeu", "agendou", "nao_quer"]) }),
+    response: okResponse,
+    async handler(): Promise<OkResponse> { return { ok: true }; },
+  }),
+
+  deleteCaptacaoContact: defineAction({
+    description: "Exclui um contato de captação.",
+    request: z.object({ clinicId: z.number().int().positive(), id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(): Promise<OkResponse> { return { ok: true }; },
+  }),
+
+  runCaptacao: defineAction({
+    description: "Inicia as chamadas de captação respeitando limite diário e horário comercial.",
+    request: z.object({ clinicId: z.number().int().positive(), simulate: z.boolean().optional() }),
+    response: z.object({
+      sent: z.number().optional(),
+      reason: z.string().optional(),
+      detail: z.string().optional(),
+      simulate: z.boolean().optional(),
+      wouldSend: z.number().optional(),
+      limiteDia: z.number().optional(),
+      sentToday: z.number().optional(),
+    }),
+    async handler() { return { sent: 0 }; },
   }),
 
   // --------------------------------------------------------- lembretes
