@@ -201,6 +201,29 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
+// Situação da assinatura Stripe da clínica, em português claro.
+function stripeStatusLabel(clinic: {
+  stripeStatus: string;
+  stripeLivemode: boolean | null;
+}): string {
+  const testSuffix = clinic.stripeLivemode === false ? " (modo teste)" : "";
+  switch (clinic.stripeStatus) {
+    case "active":
+      return `Assinatura ativa${testSuffix}`;
+    case "trialing":
+      return `Assinatura em teste${testSuffix}`;
+    case "past_due":
+    case "unpaid":
+      return `Assinatura atrasada${testSuffix}`;
+    case "canceled":
+      return `Assinatura cancelada${testSuffix}`;
+    case "incomplete":
+      return `Assinatura não concluída${testSuffix}`;
+    default:
+      return "Sem assinatura";
+  }
+}
+
 function EmptyNote({ children }: { children: ReactNode }) {
   return (
     <p className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-5 text-center text-sm text-[var(--dim)]">
@@ -789,6 +812,11 @@ function PlatformSettingsSection({
   const [showKapsoToken, setShowKapsoToken] = useState(false);
   const [kapsoMsg, setKapsoMsg] = useState("");
   const [kapsoError, setKapsoError] = useState("");
+  const [stripeKey, setStripeKey] = useState("");
+  const [showStripeKey, setShowStripeKey] = useState(false);
+  const [stripeConfirmReplace, setStripeConfirmReplace] = useState(false);
+  const [stripeMsg, setStripeMsg] = useState("");
+  const [stripeError, setStripeError] = useState("");
   const [selectedClinic, setSelectedClinic] = useState<Record<string, string>>(
     {},
   );
@@ -819,7 +847,11 @@ function PlatformSettingsSection({
       setPriceInput(centsToInput(res.monthlyPriceCents));
       setPriceError("");
       setPriceMsg(
-        `Valor mensal salvo: ${brl(res.monthlyPriceCents)}/mês por clínica. Ele já aparece na página de vendas e vale para clínicas novas.`,
+        `Valor mensal salvo: ${brl(res.monthlyPriceCents)}/mês por clínica. Ele já aparece na página de vendas e vale para clínicas novas.${
+          res.stripeConfigured
+            ? " Na Stripe, o novo valor vale para as próximas assinaturas; quem já assina mantém o preço dela."
+            : ""
+        }${res.stripeWarning ? ` ${res.stripeWarning}` : ""}`,
       );
       invalidatePlatform();
     },
@@ -846,6 +878,31 @@ function PlatformSettingsSection({
     },
     onError: (e) =>
       setKapsoError(
+        e instanceof Error ? e.message : "Não foi possível salvar a chave.",
+      ),
+  });
+
+  const saveStripeKey = useMutation({
+    mutationFn: () =>
+      api.setPlatformStripeKey({
+        ownerSessionToken: adminToken,
+        stripeSecretKey: stripeKey.trim(),
+        confirmReplace: stripeConfirmReplace,
+      }),
+    onSuccess: (res) => {
+      setStripeKey("");
+      setShowStripeKey(false);
+      setStripeConfirmReplace(false);
+      setStripeError("");
+      setStripeMsg(
+        res.stripeMode === "teste"
+          ? "Cobrança conectada em MODO TESTE. Nenhum cartão de verdade é cobrado: teste com o cartão 4242 4242 4242 4242 (qualquer validade futura e qualquer CVC). Quando estiver tudo certo, cole a chave sk_live_ para valer de verdade."
+          : "Cobrança conectada em MODO REAL. As clínicas já podem assinar pelo painel delas e o pagamento cai na sua conta Stripe.",
+      );
+      invalidatePlatform();
+    },
+    onError: (e) =>
+      setStripeError(
         e instanceof Error ? e.message : "Não foi possível salvar a chave.",
       ),
   });
@@ -884,10 +941,11 @@ function PlatformSettingsSection({
     return (
       <section className="mt-5 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]">
         <p className="font-bold text-[var(--text)]">
-          Valor mensal e conta Kapso da MS
+          Valor mensal, conta Kapso e cobrança da MS
         </p>
         <p className="mt-1 text-sm text-[var(--dim)]">
-          Para alterar o valor mensal ou vincular números de WhatsApp, saia e
+          Para alterar o valor mensal, vincular números de WhatsApp ou
+          conectar a cobrança, saia e
           entre de novo com o acesso de dona. É uma proteção extra para essas
           configurações.
         </p>
@@ -1174,6 +1232,151 @@ function PlatformSettingsSection({
           </p>
         )}
       </div>
+
+      <div className="border-t border-[var(--border)] pt-5">
+        <h2 className="font-display flex items-center gap-2 text-lg font-bold text-[var(--text)]">
+          <Wallet size={20} className="text-[var(--accent)]" aria-hidden />
+          Cobrança (Stripe)
+        </h2>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          Cole a chave secreta da sua conta Stripe uma única vez aqui. O
+          sistema confirma a chave, cria o produto e o preço mensal (
+          {settings.data ? brl(settings.data.monthlyPriceCents) : "valor do painel"}
+          /mês por clínica) e registra o aviso de pagamentos — você não
+          precisa configurar mais nada na Stripe. A clínica assina pelo
+          painel dela, com cartão, e a MS ativa a assinatura sozinha quando
+          o pagamento confirma.
+        </p>
+        {settings.data && (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            {settings.data.stripeConfigured ? (
+              <>
+                Situação:{" "}
+                <strong className="text-[var(--text)]">
+                  {settings.data.stripeMode === "teste"
+                    ? "conectada em modo teste (não cobra cartão de verdade)"
+                    : "conectada em modo real"}
+                </strong>{" "}
+                · chave salva: {settings.data.stripeKeyPreview}
+                {settings.data.stripeActiveSubscriptions > 0
+                  ? ` · ${settings.data.stripeActiveSubscriptions} assinatura(s) viva(s)`
+                  : ""}
+              </>
+            ) : (
+              "Situação: cobrança ainda não conectada. Nenhuma clínica é cobrada nem bloqueada enquanto isso."
+            )}
+          </p>
+        )}
+        <div className="mt-3 flex flex-wrap items-end gap-3">
+          <div className="min-w-64 flex-1">
+            <label className={labelCls} htmlFor="platform-stripe-key">
+              Chave secreta da sua conta Stripe
+            </label>
+            <div className="flex gap-2">
+              <input
+                id="platform-stripe-key"
+                type={showStripeKey ? "text" : "password"}
+                className={inputCls}
+                value={stripeKey}
+                onChange={(e) => setStripeKey(e.target.value)}
+                placeholder={
+                  settings.data?.stripeConfigured
+                    ? "Cole aqui somente para trocar a chave"
+                    : "sk_test_... para testar ou sk_live_... para valer"
+                }
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                className={btnGhost}
+                onClick={() => setShowStripeKey((v) => !v)}
+                aria-label={showStripeKey ? "Ocultar chave" : "Mostrar chave"}
+              >
+                {showStripeKey ? (
+                  <EyeOff size={17} aria-hidden />
+                ) : (
+                  <Eye size={17} aria-hidden />
+                )}
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            className={btnPrimary}
+            disabled={saveStripeKey.isPending || stripeKey.trim().length < 8}
+            onClick={() => {
+              setStripeError("");
+              setStripeMsg("");
+              saveStripeKey.mutate();
+            }}
+          >
+            <KeyRound size={16} aria-hidden />
+            {saveStripeKey.isPending ? "Confirmando na Stripe…" : "Salvar chave"}
+          </button>
+        </div>
+        {settings.data?.stripeConfigured &&
+          settings.data.stripeActiveSubscriptions > 0 && (
+            <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-2xl bg-[var(--surface-2)] p-4 text-sm font-semibold text-[var(--text)]">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 shrink-0 accent-[#7c3aed]"
+                checked={stripeConfirmReplace}
+                onChange={(e) => setStripeConfirmReplace(e.target.checked)}
+              />
+              <span>
+                Entendo que trocar a chave (de conta ou de teste para real)
+                não cancela as {settings.data.stripeActiveSubscriptions}{" "}
+                assinatura(s) viva(s): os próximos pagamentos delas continuam
+                na conta antiga, e só as novas assinaturas usam a nova chave.
+              </span>
+            </label>
+          )}
+        <div className="mt-4 rounded-2xl bg-[var(--surface-2)] p-4 text-sm leading-relaxed text-[var(--dim)]">
+          <p className="font-bold text-[var(--text)]">Como pegar a chave</p>
+          <ol className="mt-1 list-decimal space-y-1 pl-5">
+            <li>
+              Entre na sua conta em{" "}
+              <strong className="text-[var(--text)]">stripe.com</strong> (ou
+              crie a conta, se ainda não tiver).
+            </li>
+            <li>
+              Abra <strong className="text-[var(--text)]">Developers → API keys</strong>.
+            </li>
+            <li>
+              Copie a <strong className="text-[var(--text)]">Secret key</strong>:
+              a de teste começa com <strong className="text-[var(--text)]">sk_test_</strong> e
+              a real com <strong className="text-[var(--text)]">sk_live_</strong>.
+            </li>
+            <li>Cole aqui em cima e toque em “Salvar chave”. Pronto.</li>
+          </ol>
+          <p className="mt-2">
+            Para testar antes de valer: salve a chave de teste, assine pelo
+            painel de uma clínica com o cartão{" "}
+            <strong className="text-[var(--text)]">4242 4242 4242 4242</strong>{" "}
+            (validade futura qualquer, CVC qualquer) e confira a assinatura
+            ativa no cartão da clínica aqui no painel. Depois cole a chave
+            real (sk_live_) para começar a cobrar de verdade.
+          </p>
+          <a
+            href="https://dashboard.stripe.com/apikeys"
+            target="_blank"
+            rel="noreferrer"
+            className="mt-2 inline-flex items-center gap-1.5 font-bold text-[var(--accent)] underline"
+          >
+            Abrir minha Stripe <ExternalLink size={15} aria-hidden />
+          </a>
+        </div>
+        {stripeMsg && (
+          <p role="status" className="mt-3 font-semibold text-[var(--accent)]">
+            {stripeMsg}
+          </p>
+        )}
+        {stripeError && (
+          <p role="alert" className="mt-3 font-semibold text-[var(--danger)]">
+            {stripeError}
+          </p>
+        )}
+      </div>
     </section>
   );
 }
@@ -1348,6 +1551,12 @@ function SuperAdmin({
             <p className="mt-3 text-sm text-[var(--dim)]">
               Plano: <strong className="text-[var(--text)]">{c.planName}</strong>
               {c.lifetime ? " · vitalícia" : ` · ${brl(c.monthlyPriceCents)}/mês`}
+            </p>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Cobrança:{" "}
+              <strong className="text-[var(--text)]">
+                {c.lifetime ? "vitalícia, sem cobrança" : stripeStatusLabel(c)}
+              </strong>
             </p>
 
             {confirmBlockId === c.id ? (
@@ -3090,6 +3299,30 @@ function ProfileTab({
   go: (tab: PanelTab) => void;
 }) {
   const c = panel.clinic;
+  const currentMonthlyPriceCents = useMonthlyPriceCents();
+  const [checkoutError, setCheckoutError] = useState("");
+  const [checkoutReturn] = useState(() => {
+    if (typeof window === "undefined") return "";
+    const value = new URLSearchParams(window.location.search).get(
+      "assinatura",
+    );
+    if (value) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    return value ?? "";
+  });
+  const subscribe = useMutation({
+    mutationFn: () => api.createCheckoutSession({ clinicId: c.id }),
+    onSuccess: (res) => {
+      window.location.href = res.url;
+    },
+    onError: (e) =>
+      setCheckoutError(
+        e instanceof Error
+          ? e.message
+          : "Não foi possível abrir o pagamento agora.",
+      ),
+  });
   const rows: Array<{ label: string; value: string }> = [
     { label: "Nome da clínica", value: c.name || "—" },
     { label: "Dono / responsável", value: c.ownerName || "—" },
@@ -3161,6 +3394,66 @@ function ProfileTab({
             ? "Sua conta tem acesso para sempre, sem mensalidade."
             : "Plano mensal da sua clínica na MS. Mudanças de plano são feitas pela equipe da MS."}
         </p>
+        {!c.lifetime && (
+          <>
+            <p className="mt-2 text-sm text-[var(--dim)]">
+              Situação:{" "}
+              <strong className="text-[var(--text)]">
+                {stripeStatusLabel(c)}
+              </strong>
+              {c.status === "trial" && c.stripeStatus !== "active"
+                ? " · você está no período de teste"
+                : ""}
+            </p>
+            {checkoutReturn === "sucesso" && (
+              <p role="status" className="mt-3 font-semibold text-[var(--accent)]">
+                Pagamento recebido! Sua assinatura é ativada automaticamente
+                em instantes — atualize a página para conferir.
+              </p>
+            )}
+            {checkoutReturn === "cancelada" && (
+              <p role="status" className="mt-3 font-semibold text-[var(--dim)]">
+                Assinatura não concluída. Nada foi cobrado; você pode assinar
+                quando quiser pelo botão abaixo.
+              </p>
+            )}
+            {c.stripeStatus === "active" || c.stripeStatus === "trialing" ? (
+              <p className="mt-3 text-sm font-semibold text-[var(--accent)]">
+                Assinatura em dia. Obrigado por fazer parte da MS!
+              </p>
+            ) : c.stripeStatus === "past_due" || c.stripeStatus === "unpaid" ? (
+              <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-2 text-sm font-semibold text-[var(--danger)]">
+                O último pagamento não foi confirmado. Confira o cartão ou
+                fale com a equipe MS para regularizar — seu painel continua
+                funcionando.
+              </p>
+            ) : c.stripeConfigured ? (
+              <button
+                type="button"
+                className={`${btnPrimary} mt-4`}
+                disabled={subscribe.isPending}
+                onClick={() => {
+                  setCheckoutError("");
+                  subscribe.mutate();
+                }}
+              >
+                <Wallet size={17} aria-hidden />
+                {subscribe.isPending
+                  ? "Abrindo pagamento seguro…"
+                  : `Assinar por ${brl(currentMonthlyPriceCents)}/mês`}
+              </button>
+            ) : (
+              <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-2 text-sm font-semibold text-[var(--dim)]">
+                A cobrança ainda não foi ativada. Fale com a equipe MS.
+              </p>
+            )}
+            {checkoutError && (
+              <p role="alert" className="mt-3 font-semibold text-[var(--danger)]">
+                {checkoutError}
+              </p>
+            )}
+          </>
+        )}
       </section>
     </div>
   );

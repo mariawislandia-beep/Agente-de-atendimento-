@@ -25,9 +25,11 @@
 // gerencia o painel inteiro e o WhatsApp automático somente daquela
 // clínica, com os dados dela — nunca com dados de outra.
 //
-// Stripe: a integração foi adiada por decisão da Maria ("montar o backend
-// e conectar o Stripe depois"). As clínicas guardam stripe_status e
-// stripe_customer_id; nenhuma cobrança é simulada como real.
+// Stripe (cobrança das clínicas): mesmo padrão da conta Kapso — a Maria
+// cola a chave secreta uma vez no painel das donas e o sistema valida,
+// cria produto/preço recorrente e registra o webhook. Sem chave, a
+// cobrança fica inativa e nenhuma clínica é bloqueada. O webhook que
+// recebe os eventos roda na Vercel (api/stripe-webhook.js).
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, desc, eq } from "drizzle-orm";
@@ -51,6 +53,10 @@ const clinicShape = z.object({
   lifetime: z.boolean(),
   stripeStatus: z.string(),
   stripeCustomerId: z.string().nullable(),
+  stripeSubscriptionId: z.string().nullable(),
+  stripeLivemode: z.boolean().nullable(),
+  stripeConfigured: z.boolean(),
+  stripeMode: z.string(),
   attendantName: z.string(),
   knowledge: z.string(),
   rules: z.string(),
@@ -66,7 +72,12 @@ const clinicShape = z.object({
 
 type ClinicRow = typeof schema.clinics.$inferSelect;
 
-function toClinic(row: ClinicRow, platformKapsoToken = ""): z.infer<typeof clinicShape> {
+function toClinic(
+  row: ClinicRow,
+  settings?: PlatformSettingsRow,
+): z.infer<typeof clinicShape> {
+  const platformKapsoToken = settings?.kapsoApiToken ?? "";
+  const stripeKey = settings?.stripeSecretKey.trim() ?? "";
   return {
     id: row.id,
     name: row.name,
@@ -82,6 +93,11 @@ function toClinic(row: ClinicRow, platformKapsoToken = ""): z.infer<typeof clini
     lifetime: row.lifetime === 1,
     stripeStatus: row.stripeStatus,
     stripeCustomerId: row.stripeCustomerId,
+    stripeSubscriptionId: row.stripeSubscriptionId,
+    stripeLivemode:
+      row.stripeLivemode === null ? null : row.stripeLivemode === 1,
+    stripeConfigured: Boolean(stripeKey),
+    stripeMode: stripeModeOf(stripeKey),
     attendantName: row.attendantName,
     knowledge: row.knowledge,
     rules: row.rules,
@@ -406,8 +422,26 @@ async function loadPlatformSettings(ctx: Ctx): Promise<PlatformSettingsRow> {
   return settings;
 }
 
-function platformSettingsView(settings: PlatformSettingsRow) {
+const platformSettingsShape = z.object({
+  monthlyPriceCents: z.number(),
+  kapsoConfigured: z.boolean(),
+  kapsoTokenPreview: z.string(),
+  kapsoTokenUpdatedAt: z.string().nullable(),
+  stripeConfigured: z.boolean(),
+  stripeMode: z.string(),
+  stripeKeyPreview: z.string(),
+  stripeKeyUpdatedAt: z.string().nullable(),
+  stripePriceCents: z.number().nullable(),
+  stripeWebhookConfigured: z.boolean(),
+  stripeActiveSubscriptions: z.number(),
+});
+
+function platformSettingsView(
+  settings: PlatformSettingsRow,
+  stripeActiveSubscriptions = 0,
+): z.infer<typeof platformSettingsShape> {
   const token = settings.kapsoApiToken.trim();
+  const stripeKey = settings.stripeSecretKey.trim();
   return {
     monthlyPriceCents: settings.monthlyPriceCents,
     kapsoConfigured: Boolean(token),
@@ -415,7 +449,25 @@ function platformSettingsView(settings: PlatformSettingsRow) {
     kapsoTokenUpdatedAt: settings.kapsoTokenUpdatedAt
       ? settings.kapsoTokenUpdatedAt.toISOString()
       : null,
+    // Só estado e últimos 4 dígitos — chave e segredo nunca voltam.
+    stripeConfigured: Boolean(stripeKey),
+    stripeMode: stripeModeOf(stripeKey),
+    stripeKeyPreview: stripeKey ? `••••••••${stripeKey.slice(-4)}` : "",
+    stripeKeyUpdatedAt: settings.stripeKeyUpdatedAt
+      ? settings.stripeKeyUpdatedAt.toISOString()
+      : null,
+    stripePriceCents: settings.stripePriceCents,
+    stripeWebhookConfigured: Boolean(settings.stripeWebhookSecret),
+    stripeActiveSubscriptions,
   };
+}
+
+async function countStripeActiveSubscriptions(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const clinics = await db.select().from(schema.clinics);
+  return clinics.filter((c) =>
+    STRIPE_ACTIVE_STATUSES.includes(c.stripeStatus),
+  ).length;
 }
 
 function bytesToB64Url(bytes: Uint8Array): string {
@@ -687,6 +739,338 @@ function newWebhookSecret(): string {
   ).join("");
 }
 
+// --- Stripe (cobrança das clínicas) -----------------------------------
+// Espelho de api/actions.js: a dona cola a chave secreta uma vez e o
+// sistema valida, cria/atualiza produto e preço mensal e registra o
+// webhook. Chave e segredo nunca aparecem em log nem voltam inteiros.
+const STRIPE_API = "https://api.stripe.com";
+const STRIPE_PRODUCT_NAME = "MS — Atendimento automático para clínicas";
+const STRIPE_WEBHOOK_EVENTS = [
+  "checkout.session.completed",
+  "customer.subscription.updated",
+  "customer.subscription.deleted",
+  "invoice.paid",
+  "invoice.payment_failed",
+];
+const STRIPE_ACTIVE_STATUSES = ["active", "trialing", "past_due"];
+
+function stripeModeOf(key: string): string {
+  if (key.startsWith("sk_test_")) return "teste";
+  if (key.startsWith("sk_live_")) return "real";
+  return "nao_conectada";
+}
+
+type StripeResult = {
+  status: number;
+  ok: boolean;
+  body: Record<string, unknown> | null;
+};
+
+async function stripeFetch(
+  key: string,
+  path: string,
+  options: { method?: string; params?: Record<string, string | number> } = {},
+): Promise<StripeResult> {
+  let res: Response;
+  try {
+    const form = new URLSearchParams();
+    for (const [k, v] of Object.entries(options.params ?? {})) {
+      if (v !== "") form.append(k, String(v));
+    }
+    res = await fetch(`${STRIPE_API}${path}`, {
+      method: options.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        ...(options.params
+          ? { "Content-Type": "application/x-www-form-urlencoded" }
+          : {}),
+      },
+      body: options.params ? form.toString() : undefined,
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    throw new Error(
+      "Não foi possível falar com a Stripe agora. Confira sua conexão e tente de novo em instantes.",
+    );
+  }
+  const body = (await res.json().catch(() => null)) as Record<
+    string,
+    unknown
+  > | null;
+  if (!res.ok) {
+    console.error(
+      "[MS Stripe]",
+      options.method ?? "GET",
+      path.split("?")[0],
+      "resposta",
+      res.status,
+    );
+  }
+  return { status: res.status, ok: res.ok, body };
+}
+
+function stripeErrorMessage(result: StripeResult, fallback: string): string {
+  const error = result.body?.error as { code?: string } | undefined;
+  if (result.status === 401 || error?.code === "api_key_expired") {
+    return "A Stripe não reconheceu esta chave. Confira se você copiou a chave secreta inteira em Developers → API keys (começa com sk_test_ ou sk_live_) e tente de novo.";
+  }
+  return fallback;
+}
+
+async function validateStripeKey(key: string): Promise<{ id: string }> {
+  const res = await stripeFetch(key, "/v1/account");
+  if (!res.ok || typeof res.body?.id !== "string") {
+    throw new Error(
+      stripeErrorMessage(
+        res,
+        `A Stripe não confirmou esta chave agora (resposta ${res.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  return { id: res.body.id };
+}
+
+async function ensureStripeProduct(
+  key: string,
+  storedProductId: string,
+): Promise<string> {
+  if (storedProductId) {
+    const got = await stripeFetch(
+      key,
+      `/v1/products/${encodeURIComponent(storedProductId)}`,
+    );
+    if (got.ok && typeof got.body?.id === "string" && got.body.active !== false) {
+      if (got.body.name !== STRIPE_PRODUCT_NAME) {
+        await stripeFetch(key, `/v1/products/${encodeURIComponent(got.body.id)}`, {
+          method: "POST",
+          params: { name: STRIPE_PRODUCT_NAME },
+        });
+      }
+      return got.body.id;
+    }
+  }
+  const list = await stripeFetch(key, "/v1/products?active=true&limit=100");
+  const data = Array.isArray(list.body?.data) ? list.body.data : [];
+  const ours = data.find(
+    (p: Record<string, unknown>) =>
+      (p.metadata as { ms_platform?: string } | undefined)?.ms_platform ===
+        "1" || p.name === STRIPE_PRODUCT_NAME,
+  ) as { id?: string } | undefined;
+  if (ours?.id) return ours.id;
+  const created = await stripeFetch(key, "/v1/products", {
+    method: "POST",
+    params: {
+      name: STRIPE_PRODUCT_NAME,
+      description: "Assinatura mensal da MS por clínica.",
+      "metadata[ms_platform]": "1",
+    },
+  });
+  if (!created.ok || typeof created.body?.id !== "string") {
+    throw new Error(
+      stripeErrorMessage(
+        created,
+        `A Stripe aceitou a chave, mas não confirmou a criação do produto (resposta ${created.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  return created.body.id;
+}
+
+async function ensureStripePrice(
+  key: string,
+  productId: string,
+  storedPriceId: string,
+  amountCents: number,
+): Promise<string> {
+  if (storedPriceId) {
+    const got = await stripeFetch(
+      key,
+      `/v1/prices/${encodeURIComponent(storedPriceId)}`,
+    );
+    const p = got.body;
+    const recurring = p?.recurring as { interval?: string } | undefined;
+    if (
+      got.ok &&
+      typeof p?.id === "string" &&
+      p.active !== false &&
+      p.unit_amount === amountCents &&
+      p.currency === "brl" &&
+      recurring?.interval === "month" &&
+      p.product === productId
+    ) {
+      return p.id;
+    }
+  }
+  const created = await stripeFetch(key, "/v1/prices", {
+    method: "POST",
+    params: {
+      product: productId,
+      unit_amount: amountCents,
+      currency: "brl",
+      "recurring[interval]": "month",
+      nickname: `MS mensal ${brl(amountCents)}`,
+      "metadata[ms_platform]": "1",
+    },
+  });
+  if (!created.ok || typeof created.body?.id !== "string") {
+    throw new Error(
+      stripeErrorMessage(
+        created,
+        `A Stripe aceitou a chave, mas não confirmou a criação do preço mensal (resposta ${created.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  await stripeFetch(key, `/v1/products/${encodeURIComponent(productId)}`, {
+    method: "POST",
+    params: { default_price: created.body.id },
+  });
+  return created.body.id;
+}
+
+// O segredo do webhook só é devolvido na criação: endpoint nosso sem
+// segredo guardado é apagado e recriado para obtermos o segredo.
+async function ensureStripeWebhook(
+  key: string,
+  storedWebhookId: string,
+  storedSecret: string,
+): Promise<{ webhookId: string; secret: string }> {
+  const url = `${MS_PUBLIC_URL}/api/stripe-webhook`;
+  const eventParams: Record<string, string> = {};
+  STRIPE_WEBHOOK_EVENTS.forEach((event, i) => {
+    eventParams[`enabled_events[${i}]`] = event;
+  });
+  const list = await stripeFetch(key, "/v1/webhook_endpoints?limit=100");
+  const data = Array.isArray(list.body?.data) ? list.body.data : [];
+  const ours = data.filter(
+    (w: Record<string, unknown>) => w.url === url,
+  ) as Array<{ id: string }>;
+  const known = ours.find((w) => w.id === storedWebhookId);
+  if (known && storedSecret) {
+    const upd = await stripeFetch(
+      key,
+      `/v1/webhook_endpoints/${encodeURIComponent(known.id)}`,
+      { method: "POST", params: { ...eventParams, disabled: "false" } },
+    );
+    if (!upd.ok) {
+      throw new Error(
+        stripeErrorMessage(
+          upd,
+          `A Stripe não confirmou a atualização do webhook (resposta ${upd.status}). Tente de novo em instantes.`,
+        ),
+      );
+    }
+    for (const extra of ours) {
+      if (extra.id !== known.id) {
+        await stripeFetch(
+          key,
+          `/v1/webhook_endpoints/${encodeURIComponent(extra.id)}`,
+          { method: "DELETE" },
+        );
+      }
+    }
+    return { webhookId: known.id, secret: storedSecret };
+  }
+  for (const existing of ours) {
+    await stripeFetch(
+      key,
+      `/v1/webhook_endpoints/${encodeURIComponent(existing.id)}`,
+      { method: "DELETE" },
+    );
+  }
+  const created = await stripeFetch(key, "/v1/webhook_endpoints", {
+    method: "POST",
+    params: {
+      url,
+      description: "MS — cobrança das clínicas",
+      ...eventParams,
+      "metadata[ms_platform]": "1",
+    },
+  });
+  if (
+    !created.ok ||
+    typeof created.body?.id !== "string" ||
+    typeof created.body?.secret !== "string"
+  ) {
+    throw new Error(
+      stripeErrorMessage(
+        created,
+        `A Stripe aceitou a chave, mas não confirmou o registro do webhook (resposta ${created.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  return { webhookId: created.body.id, secret: created.body.secret };
+}
+
+async function syncStripePlatform(
+  ctx: Ctx,
+  settings: PlatformSettingsRow,
+  key: string,
+  account: { id: string },
+): Promise<void> {
+  const sameAccount =
+    settings.stripeAccountId !== "" &&
+    settings.stripeAccountId === account.id &&
+    stripeModeOf(settings.stripeSecretKey.trim()) === stripeModeOf(key);
+  const productId = await ensureStripeProduct(
+    key,
+    sameAccount ? settings.stripeProductId : "",
+  );
+  const priceId = await ensureStripePrice(
+    key,
+    productId,
+    sameAccount ? settings.stripePriceId : "",
+    settings.monthlyPriceCents,
+  );
+  const webhook = await ensureStripeWebhook(
+    key,
+    sameAccount ? settings.stripeWebhookId : "",
+    sameAccount ? settings.stripeWebhookSecret : "",
+  );
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.platformSettings)
+    .set({
+      stripeAccountId: account.id,
+      stripeProductId: productId,
+      stripePriceId: priceId,
+      stripePriceCents: settings.monthlyPriceCents,
+      stripeWebhookId: webhook.webhookId,
+      stripeWebhookSecret: webhook.secret,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.platformSettings.id, 1));
+}
+
+async function syncStripePriceAfterMonthlyChange(
+  ctx: Ctx,
+  settings: PlatformSettingsRow,
+): Promise<string> {
+  const key = settings.stripeSecretKey.trim();
+  if (!key || !settings.stripeProductId) return "";
+  if (settings.stripePriceCents === settings.monthlyPriceCents) return "";
+  try {
+    const priceId = await ensureStripePrice(
+      key,
+      settings.stripeProductId,
+      settings.stripePriceId,
+      settings.monthlyPriceCents,
+    );
+    const db = ctx.db<typeof schema>();
+    await db
+      .update(schema.platformSettings)
+      .set({
+        stripePriceId: priceId,
+        stripePriceCents: settings.monthlyPriceCents,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.platformSettings.id, 1));
+    return "";
+  } catch {
+    return "O valor mensal foi salvo, mas a Stripe não confirmou o novo preço agora. Ele será criado automaticamente antes da próxima assinatura.";
+  }
+}
+
 export const Actions = {
   getPublicConfig: defineAction({
     description: "Configuração pública da MS (valor mensal atual).",
@@ -734,7 +1118,7 @@ export const Actions = {
           .from(schema.appointments)
           .where(eq(schema.appointments.clinicId, row.id));
         clinics.push({
-          ...toClinic(row, settings.kapsoApiToken),
+          ...toClinic(row, settings),
           patientsActive: pats.filter((p) => p.status === "ativo").length,
           patientsTotal: pats.length,
           revenueCents: rev.reduce((s, r) => s + r.amountCents, 0),
@@ -928,15 +1312,13 @@ export const Actions = {
   getPlatformSettings: defineAction({
     description: "Configurações da plataforma para as donas (valor mensal e estado da conta Kapso).",
     request: z.object({ ownerSessionToken: z.string().max(2000) }),
-    response: z.object({
-      monthlyPriceCents: z.number(),
-      kapsoConfigured: z.boolean(),
-      kapsoTokenPreview: z.string(),
-      kapsoTokenUpdatedAt: z.string().nullable(),
-    }),
+    response: platformSettingsShape,
     async handler(ctx, args) {
       await requireOwnerSession(ctx, args.ownerSessionToken);
-      return platformSettingsView(await loadPlatformSettings(ctx));
+      return platformSettingsView(
+        await loadPlatformSettings(ctx),
+        await countStripeActiveSubscriptions(ctx),
+      );
     },
   }),
 
@@ -946,12 +1328,7 @@ export const Actions = {
       ownerSessionToken: z.string().max(2000),
       monthlyPriceCents: z.number().int().min(0).max(10000000),
     }),
-    response: z.object({
-      monthlyPriceCents: z.number(),
-      kapsoConfigured: z.boolean(),
-      kapsoTokenPreview: z.string(),
-      kapsoTokenUpdatedAt: z.string().nullable(),
-    }),
+    response: platformSettingsShape.extend({ stripeWarning: z.string() }),
     async handler(ctx, args) {
       await requireOwnerSession(ctx, args.ownerSessionToken);
       const db = ctx.db<typeof schema>();
@@ -963,8 +1340,146 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.platformSettings.id, 1));
+      const settings = await loadPlatformSettings(ctx);
+      const stripeWarning =
+        await syncStripePriceAfterMonthlyChange(ctx, settings);
       ctx.invalidateQueries();
-      return platformSettingsView(await loadPlatformSettings(ctx));
+      return {
+        ...platformSettingsView(
+          await loadPlatformSettings(ctx),
+          await countStripeActiveSubscriptions(ctx),
+        ),
+        stripeWarning,
+      };
+    },
+  }),
+
+  setPlatformStripeKey: defineAction({
+    description:
+      "Salva a chave secreta da Stripe da MS, validando e registrando produto, preço e webhook.",
+    request: z.object({
+      ownerSessionToken: z.string().max(2000),
+      stripeSecretKey: z.string().trim().min(8).max(600),
+      confirmReplace: z.boolean().default(false),
+    }),
+    response: platformSettingsShape,
+    async handler(ctx, args) {
+      await requireOwnerSession(ctx, args.ownerSessionToken);
+      const key = args.stripeSecretKey;
+      if (!/^sk_(test|live)_/.test(key)) {
+        throw new Error(
+          "Esta não parece a chave secreta da Stripe. Ela começa com sk_test_ (modo teste) ou sk_live_ (modo real) e fica em Developers → API keys, na sua conta Stripe.",
+        );
+      }
+      const account = await validateStripeKey(key);
+      const settings = await loadPlatformSettings(ctx);
+      const currentKey = settings.stripeSecretKey.trim();
+      const changingAccountOrMode =
+        currentKey !== "" &&
+        currentKey !== key &&
+        (stripeModeOf(currentKey) !== stripeModeOf(key) ||
+          (settings.stripeAccountId !== "" &&
+            settings.stripeAccountId !== account.id));
+      const db = ctx.db<typeof schema>();
+      const clinics = await db.select().from(schema.clinics);
+      const activeClinics = clinics.filter((c) =>
+        STRIPE_ACTIVE_STATUSES.includes(c.stripeStatus),
+      );
+      if (
+        changingAccountOrMode &&
+        activeClinics.length > 0 &&
+        !args.confirmReplace
+      ) {
+        throw new Error(
+          `Atenção: ${activeClinics.length} clínica(s) têm assinatura viva na conta/modo atual (${activeClinics
+            .map((c) => c.name)
+            .join(", ")}). Trocar a chave não cancela nem apaga essas assinaturas, mas os próximos pagamentos delas continuam na conta antiga e a MS passa a cobrar novas assinaturas pela nova chave. Marque a confirmação abaixo e salve de novo se for isso mesmo.`,
+        );
+      }
+      await syncStripePlatform(ctx, settings, key, account);
+      await db
+        .update(schema.platformSettings)
+        .set({
+          stripeSecretKey: key,
+          stripeKeyUpdatedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.platformSettings.id, 1));
+      ctx.invalidateQueries();
+      return platformSettingsView(
+        await loadPlatformSettings(ctx),
+        activeClinics.length,
+      );
+    },
+  }),
+
+  createCheckoutSession: defineAction({
+    description:
+      "Cria a sessão de checkout de assinatura da clínica na Stripe.",
+    request: z.object({ clinicId: z.number().int().positive() }),
+    response: z.object({ url: z.string() }),
+    async handler(ctx, args) {
+      const clinic = await loadClinic(ctx, args.clinicId);
+      if (clinic.lifetime === 1) {
+        throw new Error("Esta conta é vitalícia e não precisa de assinatura.");
+      }
+      let settings = await loadPlatformSettings(ctx);
+      const key = settings.stripeSecretKey.trim();
+      if (!key || !settings.stripeProductId) {
+        throw new Error(
+          "A cobrança ainda não foi ativada. Fale com a equipe MS.",
+        );
+      }
+      if (
+        STRIPE_ACTIVE_STATUSES.includes(clinic.stripeStatus) &&
+        clinic.stripeSubscriptionId
+      ) {
+        throw new Error(
+          clinic.stripeStatus === "past_due"
+            ? "Sua assinatura está com pagamento atrasado. Fale com a equipe MS para regularizar."
+            : "Esta clínica já tem uma assinatura ativa na MS.",
+        );
+      }
+      const warning = await syncStripePriceAfterMonthlyChange(ctx, settings);
+      settings = await loadPlatformSettings(ctx);
+      if (warning || !settings.stripePriceId) {
+        throw new Error(
+          "Não foi possível preparar a cobrança agora. Tente de novo em instantes ou fale com a equipe MS.",
+        );
+      }
+      const params: Record<string, string | number> = {
+        mode: "subscription",
+        "line_items[0][price]": settings.stripePriceId,
+        "line_items[0][quantity]": 1,
+        client_reference_id: String(clinic.id),
+        "metadata[clinicId]": String(clinic.id),
+        "subscription_data[metadata][clinicId]": String(clinic.id),
+        success_url: `${MS_PUBLIC_URL}/?assinatura=sucesso`,
+        cancel_url: `${MS_PUBLIC_URL}/?assinatura=cancelada`,
+        locale: "pt-BR",
+      };
+      const sameModeCustomer =
+        clinic.stripeCustomerId &&
+        clinic.stripeLivemode !== null &&
+        (clinic.stripeLivemode === 1) === (stripeModeOf(key) === "real");
+      if (sameModeCustomer && clinic.stripeCustomerId) {
+        params.customer = clinic.stripeCustomerId;
+      } else if (clinic.email) {
+        params.customer_email = clinic.email;
+      }
+      const res = await stripeFetch(key, "/v1/checkout/sessions", {
+        method: "POST",
+        params,
+      });
+      if (!res.ok || typeof res.body?.url !== "string") {
+        throw new Error(
+          stripeErrorMessage(
+            res,
+            "Não foi possível abrir o pagamento agora. Tente de novo em instantes ou fale com a equipe MS.",
+          ),
+        );
+      }
+      return { url: res.body.url };
     },
   }),
 
@@ -974,13 +1489,7 @@ export const Actions = {
       ownerSessionToken: z.string().max(2000),
       kapsoToken: z.string().trim().min(8).max(600),
     }),
-    response: z.object({
-      monthlyPriceCents: z.number(),
-      kapsoConfigured: z.boolean(),
-      kapsoTokenPreview: z.string(),
-      kapsoTokenUpdatedAt: z.string().nullable(),
-      numbersCount: z.number(),
-    }),
+    response: platformSettingsShape.extend({ numbersCount: z.number() }),
     async handler(ctx, args) {
       await requireOwnerSession(ctx, args.ownerSessionToken);
       const numbers = await fetchKapsoNumbers(args.kapsoToken);
@@ -1026,11 +1535,7 @@ export const Actions = {
   listPlatformKapsoNumbers: defineAction({
     description: "Lista os números da conta Kapso da MS e o vínculo de cada um.",
     request: z.object({ ownerSessionToken: z.string().max(2000) }),
-    response: z.object({
-      monthlyPriceCents: z.number(),
-      kapsoConfigured: z.boolean(),
-      kapsoTokenPreview: z.string(),
-      kapsoTokenUpdatedAt: z.string().nullable(),
+    response: platformSettingsShape.extend({
       numbers: z.array(
         z.object({
           phoneNumberId: z.string(),
@@ -1679,7 +2184,7 @@ export const Actions = {
       const apptById = new Map(appointments.map((a) => [a.id, a]));
 
       return {
-        clinic: toClinic(clinic, settings.kapsoApiToken),
+        clinic: toClinic(clinic, settings),
         services: services.map((s) => ({
           id: s.id,
           name: s.name,

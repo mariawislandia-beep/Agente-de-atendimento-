@@ -24,10 +24,14 @@ export const clinics = sqliteTable("clinics", {
   planName: text("plan_name").notNull().default("MS Mensal"),
   monthlyPriceCents: integer("monthly_price_cents").notNull().default(49990),
   lifetime: integer("lifetime").notNull().default(0),
-  // Stripe is connected later by decision of the owner; the integration
-  // points live here so nothing needs reshaping when it is linked.
+  // Cobrança Stripe: a dona cola a chave secreta uma vez no painel e o
+  // sistema registra produto, preço e webhook (ver api/actions.js na
+  // Vercel). A clínica guarda o estado da assinatura dela.
   stripeStatus: text("stripe_status").notNull().default("a_conectar"),
   stripeCustomerId: text("stripe_customer_id"),
+  stripeSubscriptionId: text("stripe_subscription_id"),
+  // 1 = assinatura em modo real, 0 = modo teste, null = nenhuma.
+  stripeLivemode: integer("stripe_livemode"),
   // Senha de acesso da clínica ao painel — só o HASH PBKDF2 fica gravado,
   // nunca a senha em texto. Clínicas antigas sem hash definem a senha no
   // primeiro login (ver loginClinic).
@@ -61,8 +65,10 @@ export const clinics = sqliteTable("clinics", {
     .$defaultFn(() => new Date()),
 });
 
-// Configurações da plataforma MS: valor mensal padrão e chave única da
-// conta Kapso da Maria. A chave nunca é devolvida inteira ao frontend.
+// Configurações da plataforma MS: valor mensal padrão, chave única da
+// conta Kapso da Maria e cobrança Stripe (chave secreta, produto, preço
+// e webhook registrados automaticamente). Nenhuma chave é devolvida
+// inteira ao frontend.
 export const platformSettings = sqliteTable("platform_settings", {
   id: integer("id").primaryKey(),
   monthlyPriceCents: integer("monthly_price_cents").notNull().default(49990),
@@ -70,6 +76,20 @@ export const platformSettings = sqliteTable("platform_settings", {
   kapsoTokenUpdatedAt: integer("kapso_token_updated_at", {
     mode: "timestamp_ms",
   }),
+  stripeSecretKey: text("stripe_secret_key").notNull().default(""),
+  stripeKeyUpdatedAt: integer("stripe_key_updated_at", {
+    mode: "timestamp_ms",
+  }),
+  stripeAccountId: text("stripe_account_id").notNull().default(""),
+  stripeProductId: text("stripe_product_id").notNull().default(""),
+  stripePriceId: text("stripe_price_id").notNull().default(""),
+  stripePriceCents: integer("stripe_price_cents"),
+  stripeWebhookId: text("stripe_webhook_id").notNull().default(""),
+  stripeWebhookSecret: text("stripe_webhook_secret").notNull().default(""),
+  // JSON: ids de eventos do webhook já processados (idempotência).
+  stripeProcessedEventIds: text("stripe_processed_event_ids")
+    .notNull()
+    .default("[]"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

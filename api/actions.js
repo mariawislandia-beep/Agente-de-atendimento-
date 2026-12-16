@@ -54,6 +54,19 @@ function emptyDb() {
       monthlyPriceCents: DEFAULT_MONTHLY_PRICE_CENTS,
       kapsoApiToken: "",
       kapsoTokenUpdatedAt: null,
+      // Cobrança Stripe da MS: chave secreta da conta da Maria (só aqui,
+      // no backend), produto/preço recorrente e webhook registrados
+      // automaticamente ao salvar a chave. Tudo vazio = cobrança ainda
+      // não ativada; nada é cobrado e nenhuma clínica é bloqueada.
+      stripeSecretKey: "",
+      stripeKeyUpdatedAt: null,
+      stripeAccountId: "",
+      stripeProductId: "",
+      stripePriceId: "",
+      stripePriceCents: null,
+      stripeWebhookId: "",
+      stripeWebhookSecret: "",
+      stripeProcessedEventIds: [],
     },
   };
   for (const t of TABLE_NAMES) {
@@ -100,6 +113,33 @@ function normalizeDb(raw) {
     const updatedAt = Number(raw.settings.kapsoTokenUpdatedAt);
     db.settings.kapsoTokenUpdatedAt =
       Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : null;
+    for (const field of [
+      "stripeSecretKey",
+      "stripeAccountId",
+      "stripeProductId",
+      "stripePriceId",
+      "stripeWebhookId",
+      "stripeWebhookSecret",
+    ]) {
+      if (typeof raw.settings[field] === "string") {
+        db.settings[field] = raw.settings[field].trim();
+      }
+    }
+    const stripeUpdatedAt = Number(raw.settings.stripeKeyUpdatedAt);
+    db.settings.stripeKeyUpdatedAt =
+      Number.isFinite(stripeUpdatedAt) && stripeUpdatedAt > 0
+        ? stripeUpdatedAt
+        : null;
+    const stripePriceCents = Number(raw.settings.stripePriceCents);
+    db.settings.stripePriceCents =
+      Number.isInteger(stripePriceCents) && stripePriceCents >= 0
+        ? stripePriceCents
+        : null;
+    if (Array.isArray(raw.settings.stripeProcessedEventIds)) {
+      db.settings.stripeProcessedEventIds = raw.settings.stripeProcessedEventIds
+        .filter((id) => typeof id === "string" && id.trim())
+        .slice(-500);
+    }
   }
   // Migração do modelo antigo (token por clínica) para a conta Kapso
   // única da Maria: promove o token da clínica de teste conectada (ou da
@@ -503,6 +543,14 @@ function toClinic(row, db) {
     lifetime: row.lifetime === 1,
     stripeStatus: row.stripeStatus || "a_conectar",
     stripeCustomerId: row.stripeCustomerId ?? null,
+    stripeSubscriptionId: row.stripeSubscriptionId ?? null,
+    // true = assinatura em modo real, false = modo teste, null = nenhuma.
+    stripeLivemode:
+      typeof row.stripeLivemode === "boolean" ? row.stripeLivemode : null,
+    // A clínica só sabe SE a cobrança está ativada e em que modo — nunca
+    // vê a chave secreta da Stripe.
+    stripeConfigured: Boolean(platformStripeKey(db)),
+    stripeMode: stripeModeOf(platformStripeKey(db)),
     attendantName: row.attendantName || "Maria",
     knowledge: row.knowledge || "",
     rules: row.rules || "",
@@ -538,6 +586,8 @@ function newClinicDefaults(db) {
     lifetime: 0,
     stripeStatus: "a_conectar",
     stripeCustomerId: null,
+    stripeSubscriptionId: null,
+    stripeLivemode: null,
     passwordHash: "",
     attendantName: "Maria",
     knowledge: "",
@@ -740,11 +790,23 @@ async function fetchKapsoNumbers(token) {
 
 function platformSettingsView(db) {
   const token = platformKapsoToken(db);
+  const stripeKey = platformStripeKey(db);
   return {
     monthlyPriceCents: db.settings.monthlyPriceCents,
     kapsoConfigured: Boolean(token),
     kapsoTokenPreview: token ? `••••••••${token.slice(-4)}` : "",
     kapsoTokenUpdatedAt: iso(db.settings.kapsoTokenUpdatedAt),
+    // Cobrança Stripe: só estado e últimos 4 dígitos — a chave secreta e
+    // o segredo do webhook nunca voltam para o frontend.
+    stripeConfigured: Boolean(stripeKey),
+    stripeMode: stripeModeOf(stripeKey),
+    stripeKeyPreview: stripeKey ? `••••••••${stripeKey.slice(-4)}` : "",
+    stripeKeyUpdatedAt: iso(db.settings.stripeKeyUpdatedAt),
+    stripePriceCents: db.settings.stripePriceCents ?? null,
+    stripeWebhookConfigured: Boolean(db.settings.stripeWebhookSecret),
+    stripeActiveSubscriptions: db.clinics.filter((c) =>
+      STRIPE_ACTIVE_STATUSES.includes(c.stripeStatus),
+    ).length,
   };
 }
 
@@ -939,6 +1001,516 @@ async function sendKapsoText({ token, phoneNumberId, to, recipient, text }) {
     console.error("[MS Kapso] envio exceção:", e && e.message ? e.message : String(e));
     return { ok: false, status: 0 };
   }
+}
+
+// --- Stripe (cobrança das clínicas) --------------------------------------
+// Mesmo padrão da conta Kapso: a Maria cola a chave secreta UMA vez no
+// painel das donas e o sistema faz o resto — valida a chave na Stripe,
+// cria/atualiza o produto e o preço recorrente mensal a partir do valor
+// do painel e registra o webhook. A chave e o segredo do webhook ficam
+// só neste documento privado do backend; nunca aparecem em log nem
+// voltam inteiros para o frontend (só os últimos 4 dígitos da chave).
+// Sem chave salva a cobrança fica inativa: nenhum checkout é criado e
+// nenhuma clínica é bloqueada por isso.
+const STRIPE_API = "https://api.stripe.com";
+const STRIPE_PRODUCT_NAME = "MS — Atendimento automático para clínicas";
+const STRIPE_WEBHOOK_EVENTS = [
+  "checkout.session.completed",
+  "customer.subscription.updated",
+  "customer.subscription.deleted",
+  "invoice.paid",
+  "invoice.payment_failed",
+];
+// Assinatura "viva" na Stripe (conta para o aviso ao trocar a chave e
+// impede checkout duplicado para quem já assina).
+const STRIPE_ACTIVE_STATUSES = ["active", "trialing", "past_due"];
+
+function platformStripeKey(db) {
+  return db && db.settings && typeof db.settings.stripeSecretKey === "string"
+    ? db.settings.stripeSecretKey.trim()
+    : "";
+}
+
+// "nao_conectada" | "teste" (sk_test_) | "real" (sk_live_)
+function stripeModeOf(key) {
+  if (!key) return "nao_conectada";
+  if (key.startsWith("sk_test_")) return "teste";
+  if (key.startsWith("sk_live_")) return "real";
+  return "nao_conectada";
+}
+
+function stripeWebhookUrl() {
+  return `${MS_PUBLIC_URL}/api/stripe-webhook`;
+}
+
+function redactStripe(text, secrets) {
+  let out = String(text || "");
+  for (const s of secrets || []) {
+    if (s) out = out.split(s).join("[redigido]");
+  }
+  return out
+    .replace(/sk_(test|live)_[A-Za-z0-9]+/g, "[chave-redigida]")
+    .replace(/whsec_[A-Za-z0-9]+/g, "[segredo-redigido]")
+    .slice(0, 500);
+}
+
+// Corpo application/x-www-form-urlencoded com chaves em colchetes, do
+// jeito que a API da Stripe espera (metadata[clinicId]=..., etc.).
+function stripeForm(params) {
+  const form = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v === undefined || v === null || v === "") continue;
+    form.append(k, String(v));
+  }
+  return form.toString();
+}
+
+// Chamada à API da Stripe. Devolve { status, body } sem lançar por
+// status HTTP; lança erro em português só se não conseguir falar com a
+// Stripe. A chave nunca vai para log.
+async function stripeFetch(key, path, { method = "GET", params } = {}) {
+  let res;
+  try {
+    res = await fetch(`${STRIPE_API}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        ...(params
+          ? { "Content-Type": "application/x-www-form-urlencoded" }
+          : {}),
+      },
+      body: params ? stripeForm(params) : undefined,
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (e) {
+    console.error(
+      "[MS Stripe] exceção falando com a Stripe:",
+      e && e.message ? e.message : String(e),
+    );
+    throw err(
+      "Não foi possível falar com a Stripe agora. Confira sua conexão e tente de novo em instantes.",
+    );
+  }
+  const text = await res.text().catch(() => "");
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  if (!res.ok) {
+    console.error(
+      "[MS Stripe]",
+      method,
+      path.split("?")[0],
+      "resposta",
+      res.status,
+      redactStripe(text, [key]),
+    );
+  }
+  return { status: res.status, ok: res.ok, body };
+}
+
+function stripeErrorMessage(result, fallback) {
+  const code =
+    result && result.body && result.body.error && result.body.error.code;
+  if (result && (result.status === 401 || code === "api_key_expired")) {
+    return "A Stripe não reconheceu esta chave. Confira se você copiou a chave secreta inteira em Developers → API keys (começa com sk_test_ ou sk_live_) e tente de novo.";
+  }
+  return fallback;
+}
+
+// Valida a chave e devolve a conta. Lança erro em português se inválida.
+async function validateStripeKey(key) {
+  const res = await stripeFetch(key, "/v1/account");
+  if (!res.ok || !res.body || !res.body.id) {
+    throw err(
+      stripeErrorMessage(
+        res,
+        `A Stripe não confirmou esta chave agora (resposta ${res.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  return res.body;
+}
+
+// Garante o produto da MS na conta: reutiliza o guardado (se ainda
+// existir nesta conta), senão procura um produto nosso já criado e, por
+// fim, cria. Devolve o id do produto.
+async function ensureStripeProduct(key, storedProductId) {
+  if (storedProductId) {
+    const got = await stripeFetch(
+      key,
+      `/v1/products/${encodeURIComponent(storedProductId)}`,
+    );
+    if (got.ok && got.body && got.body.id && got.body.active !== false) {
+      if (got.body.name !== STRIPE_PRODUCT_NAME) {
+        await stripeFetch(key, `/v1/products/${encodeURIComponent(got.body.id)}`, {
+          method: "POST",
+          params: { name: STRIPE_PRODUCT_NAME },
+        });
+      }
+      return got.body.id;
+    }
+    // Produto guardado não existe nesta conta (chave trocada): segue
+    // para procurar/criar, sem derrubar nada.
+  }
+  const list = await stripeFetch(key, "/v1/products?active=true&limit=100");
+  if (list.ok && list.body && Array.isArray(list.body.data)) {
+    const ours = list.body.data.find(
+      (p) =>
+        p &&
+        ((p.metadata && p.metadata.ms_platform === "1") ||
+          p.name === STRIPE_PRODUCT_NAME),
+    );
+    if (ours && ours.id) return ours.id;
+  }
+  const created = await stripeFetch(key, "/v1/products", {
+    method: "POST",
+    params: {
+      name: STRIPE_PRODUCT_NAME,
+      description: "Assinatura mensal da MS por clínica.",
+      "metadata[ms_platform]": "1",
+    },
+  });
+  if (!created.ok || !created.body || !created.body.id) {
+    throw err(
+      stripeErrorMessage(
+        created,
+        `A Stripe aceitou a chave, mas não confirmou a criação do produto (resposta ${created.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  return created.body.id;
+}
+
+// Garante um preço recorrente mensal (BRL) no valor atual do painel.
+// Se o preço guardado já é esse valor, reutiliza; se o valor mudou,
+// cria um preço NOVO (assinaturas existentes mantêm o preço delas) e
+// passa a usá-lo nas novas assinaturas.
+async function ensureStripePrice(key, productId, storedPriceId, amountCents) {
+  if (storedPriceId) {
+    const got = await stripeFetch(
+      key,
+      `/v1/prices/${encodeURIComponent(storedPriceId)}`,
+    );
+    const p = got.body;
+    if (
+      got.ok &&
+      p &&
+      p.id &&
+      p.active !== false &&
+      p.unit_amount === amountCents &&
+      p.currency === "brl" &&
+      p.recurring &&
+      p.recurring.interval === "month" &&
+      p.product === productId
+    ) {
+      return { priceId: p.id, created: false };
+    }
+  }
+  const created = await stripeFetch(key, "/v1/prices", {
+    method: "POST",
+    params: {
+      product: productId,
+      unit_amount: amountCents,
+      currency: "brl",
+      "recurring[interval]": "month",
+      nickname: `MS mensal ${brl(amountCents)}`,
+      "metadata[ms_platform]": "1",
+    },
+  });
+  if (!created.ok || !created.body || !created.body.id) {
+    throw err(
+      stripeErrorMessage(
+        created,
+        `A Stripe aceitou a chave, mas não confirmou a criação do preço mensal (resposta ${created.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  // Preço padrão do produto = preço atual (melhor esforço).
+  await stripeFetch(key, `/v1/products/${encodeURIComponent(productId)}`, {
+    method: "POST",
+    params: { default_price: created.body.id },
+  });
+  return { priceId: created.body.id, created: true };
+}
+
+// Registra o webhook da MS na Stripe. Se já existir um endpoint nosso
+// para esta URL e tivermos o segredo guardado dele, atualiza os eventos
+// e reutiliza. O segredo (whsec_...) só é devolvido na criação: se o
+// endpoint já existir sem segredo guardado, ele é apagado e recriado
+// para obtermos o segredo. Duplicados nossos são removidos.
+async function ensureStripeWebhook(key, storedWebhookId, storedSecret) {
+  const url = stripeWebhookUrl();
+  const eventParams = {};
+  STRIPE_WEBHOOK_EVENTS.forEach((event, i) => {
+    eventParams[`enabled_events[${i}]`] = event;
+  });
+  const list = await stripeFetch(key, "/v1/webhook_endpoints?limit=100");
+  const ours =
+    list.ok && list.body && Array.isArray(list.body.data)
+      ? list.body.data.filter((w) => w && w.url === url)
+      : [];
+  const known = ours.find((w) => w.id === storedWebhookId);
+  if (known && storedSecret) {
+    const upd = await stripeFetch(
+      key,
+      `/v1/webhook_endpoints/${encodeURIComponent(known.id)}`,
+      {
+        method: "POST",
+        params: { ...eventParams, disabled: "false" },
+      },
+    );
+    if (!upd.ok) {
+      throw err(
+        stripeErrorMessage(
+          upd,
+          `A Stripe não confirmou a atualização do webhook (resposta ${upd.status}). Tente de novo em instantes.`,
+        ),
+      );
+    }
+    for (const extra of ours) {
+      if (extra.id !== known.id) {
+        await stripeFetch(
+          key,
+          `/v1/webhook_endpoints/${encodeURIComponent(extra.id)}`,
+          { method: "DELETE" },
+        );
+      }
+    }
+    return { webhookId: known.id, secret: storedSecret };
+  }
+  for (const existing of ours) {
+    await stripeFetch(
+      key,
+      `/v1/webhook_endpoints/${encodeURIComponent(existing.id)}`,
+      { method: "DELETE" },
+    );
+  }
+  const created = await stripeFetch(key, "/v1/webhook_endpoints", {
+    method: "POST",
+    params: {
+      url,
+      description: "MS — cobrança das clínicas",
+      ...eventParams,
+      "metadata[ms_platform]": "1",
+    },
+  });
+  if (
+    !created.ok ||
+    !created.body ||
+    !created.body.id ||
+    !created.body.secret
+  ) {
+    throw err(
+      stripeErrorMessage(
+        created,
+        `A Stripe aceitou a chave, mas não confirmou o registro do webhook (resposta ${created.status}). Tente de novo em instantes.`,
+      ),
+    );
+  }
+  return { webhookId: created.body.id, secret: created.body.secret };
+}
+
+// Sincroniza produto + preço + webhook com a chave dada e grava os ids
+// nas configurações. Não toca em nenhuma clínica nem em assinatura
+// existente. Se a conta/modo da chave é outra, os ids guardados da
+// conta anterior são descartados (não existem na nova).
+async function syncStripePlatform(db, key, account) {
+  const sameAccount =
+    db.settings.stripeAccountId &&
+    account &&
+    db.settings.stripeAccountId === account.id &&
+    stripeModeOf(platformStripeKey(db)) === stripeModeOf(key);
+  const productId = await ensureStripeProduct(
+    key,
+    sameAccount ? db.settings.stripeProductId : "",
+  );
+  const { priceId } = await ensureStripePrice(
+    key,
+    productId,
+    sameAccount ? db.settings.stripePriceId : "",
+    db.settings.monthlyPriceCents,
+  );
+  const webhook = await ensureStripeWebhook(
+    key,
+    sameAccount ? db.settings.stripeWebhookId : "",
+    sameAccount ? db.settings.stripeWebhookSecret : "",
+  );
+  db.settings.stripeAccountId = account && account.id ? account.id : "";
+  db.settings.stripeProductId = productId;
+  db.settings.stripePriceId = priceId;
+  db.settings.stripePriceCents = db.settings.monthlyPriceCents;
+  db.settings.stripeWebhookId = webhook.webhookId;
+  db.settings.stripeWebhookSecret = webhook.secret;
+  return { productId, priceId, webhookId: webhook.webhookId };
+}
+
+// Depois que o valor mensal muda no painel: cria o novo preço na Stripe
+// para as PRÓXIMAS assinaturas. Melhor esforço com aviso — o valor do
+// painel é salvo de qualquer jeito e o checkout confere o preço antes
+// de criar a sessão, então nada fica cobrando valor velho.
+async function syncStripePriceAfterMonthlyChange(db) {
+  const key = platformStripeKey(db);
+  if (!key || !db.settings.stripeProductId) return "";
+  if (db.settings.stripePriceCents === db.settings.monthlyPriceCents) {
+    return "";
+  }
+  try {
+    const { priceId } = await ensureStripePrice(
+      key,
+      db.settings.stripeProductId,
+      db.settings.stripePriceId,
+      db.settings.monthlyPriceCents,
+    );
+    db.settings.stripePriceId = priceId;
+    db.settings.stripePriceCents = db.settings.monthlyPriceCents;
+    console.error(
+      "[MS Stripe] novo preço mensal criado para novas assinaturas:",
+      brl(db.settings.monthlyPriceCents),
+    );
+    return "";
+  } catch (e) {
+    console.error(
+      "[MS Stripe] não foi possível criar o novo preço agora:",
+      e && e.message ? e.message : String(e),
+    );
+    return "O valor mensal foi salvo, mas a Stripe não confirmou o novo preço agora. Ele será criado automaticamente antes da próxima assinatura.";
+  }
+}
+
+// --- eventos do webhook da Stripe -----------------------------------------
+// A clínica é identificada pelo metadata clinicId (sessão de checkout e
+// assinatura) e/ou pelo stripe_customer_id já guardado.
+function stripeEventClinic(db, obj) {
+  const metadata =
+    obj && obj.metadata && typeof obj.metadata === "object"
+      ? obj.metadata
+      : {};
+  const subDetails =
+    obj &&
+    obj.parent &&
+    obj.parent.subscription_details &&
+    typeof obj.parent.subscription_details === "object"
+      ? obj.parent.subscription_details
+      : {};
+  const subMetadata =
+    subDetails.metadata && typeof subDetails.metadata === "object"
+      ? subDetails.metadata
+      : {};
+  const clinicId = Number(
+    metadata.clinicId ||
+      subMetadata.clinicId ||
+      (obj && obj.client_reference_id) ||
+      0,
+  );
+  if (Number.isInteger(clinicId) && clinicId > 0) {
+    const byId = db.clinics.find((c) => c.id === clinicId);
+    if (byId) return byId;
+  }
+  const customerId = stripeIdOf(obj && obj.customer);
+  if (customerId) {
+    return (
+      db.clinics.find((c) => c.stripeCustomerId === customerId) || null
+    );
+  }
+  return null;
+}
+
+function stripeIdOf(value) {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object" && typeof value.id === "string") {
+    return value.id.trim();
+  }
+  return "";
+}
+
+function stripeSubscriptionIdOf(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  return (
+    stripeIdOf(obj.subscription) ||
+    stripeIdOf(
+      obj.parent &&
+        obj.parent.subscription_details &&
+        obj.parent.subscription_details.subscription,
+    ) ||
+    (obj.object === "subscription" ? stripeIdOf(obj.id) : "")
+  );
+}
+
+// Aplica um evento já verificado ao banco (mutação em memória; quem
+// chama grava com withDb). Devolve um resumo para log, sem segredos.
+function applyStripeEvent(db, event) {
+  const type = String((event && event.type) || "");
+  const obj =
+    event && event.data && typeof event.data.object === "object"
+      ? event.data.object
+      : {};
+  const clinic = stripeEventClinic(db, obj);
+  if (!clinic) {
+    console.error("[MS Stripe] evento sem clínica identificada:", type);
+    return { applied: false, type };
+  }
+  if (typeof event.livemode === "boolean") {
+    clinic.stripeLivemode = event.livemode;
+  }
+  const customerId = stripeIdOf(obj.customer);
+  if (customerId) clinic.stripeCustomerId = customerId;
+  const subscriptionId = stripeSubscriptionIdOf(obj);
+  if (subscriptionId) clinic.stripeSubscriptionId = subscriptionId;
+
+  const markActive = () => {
+    clinic.stripeStatus = "active";
+    if (clinic.lifetime !== 1) clinic.status = "ativa";
+  };
+
+  if (type === "checkout.session.completed") {
+    if (obj.payment_status === "paid" || obj.payment_status === "no_payment_required") {
+      markActive();
+      // A assinatura cobra o preço atual do painel: a mensalidade da
+      // clínica passa a ser esse valor.
+      clinic.monthlyPriceCents = db.settings.monthlyPriceCents;
+    } else if (!STRIPE_ACTIVE_STATUSES.includes(clinic.stripeStatus)) {
+      clinic.stripeStatus = "incomplete";
+    }
+  } else if (type === "customer.subscription.updated") {
+    const status = String(obj.status || "").trim();
+    if (status) clinic.stripeStatus = status;
+    if (status === "active" || status === "trialing") {
+      if (clinic.lifetime !== 1 && clinic.status !== "bloqueada") {
+        clinic.status = "ativa";
+      }
+    } else if (status === "canceled" || status === "incomplete_expired") {
+      if (clinic.lifetime !== 1 && clinic.status === "ativa") {
+        clinic.status = "trial";
+      }
+    }
+    // past_due/unpaid: marca inadimplente, mas não bloqueia sozinho —
+    // quem decide bloquear é a dona no painel.
+  } else if (type === "customer.subscription.deleted") {
+    clinic.stripeStatus = "canceled";
+    if (clinic.lifetime !== 1 && clinic.status === "ativa") {
+      clinic.status = "trial";
+    }
+  } else if (type === "invoice.paid") {
+    markActive();
+  } else if (type === "invoice.payment_failed") {
+    clinic.stripeStatus = "past_due";
+  } else {
+    return { applied: false, type, clinicId: clinic.id };
+  }
+  console.error(
+    "[MS Stripe] evento",
+    type,
+    "clínica",
+    clinic.id,
+    "assinatura",
+    clinic.stripeStatus,
+    clinic.stripeLivemode ? "(real)" : "(teste)",
+  );
+  return { applied: true, type, clinicId: clinic.id, stripeStatus: clinic.stripeStatus };
 }
 
 // Resposta da agente: mesma lógica do testAgent, extraída para função
@@ -1258,7 +1830,135 @@ const Actions = {
         max: 10000000,
         label: "valor mensal",
       });
+      // Com a Stripe conectada, o novo valor vira um novo preço para as
+      // próximas assinaturas (as existentes mantêm o preço delas).
+      const stripeWarning = await syncStripePriceAfterMonthlyChange(db);
+      return { ...platformSettingsView(db), stripeWarning };
+    },
+  },
+
+  // Salva a chave secreta da Stripe da Maria: valida na Stripe, cria/
+  // atualiza produto, preço mensal e webhook, e só então grava a chave.
+  // Trocar de conta/modo com assinaturas vivas exige confirmação
+  // explícita e nunca apaga o status das clínicas.
+  setPlatformStripeKey: {
+    async handler(db, args) {
+      requireOwnerSession(db, args.ownerSessionToken);
+      const key = reqStr(args.stripeSecretKey, {
+        min: 8,
+        max: 600,
+        label: "a chave secreta da Stripe",
+      });
+      if (!/^sk_(test|live)_/.test(key)) {
+        throw err(
+          "Esta não parece a chave secreta da Stripe. Ela começa com sk_test_ (modo teste) ou sk_live_ (modo real) e fica em Developers → API keys, na sua conta Stripe.",
+        );
+      }
+      const account = await validateStripeKey(key);
+      const currentKey = platformStripeKey(db);
+      const changingAccountOrMode =
+        Boolean(currentKey) &&
+        currentKey !== key &&
+        (stripeModeOf(currentKey) !== stripeModeOf(key) ||
+          (db.settings.stripeAccountId &&
+            db.settings.stripeAccountId !== account.id));
+      const activeClinics = db.clinics.filter((c) =>
+        STRIPE_ACTIVE_STATUSES.includes(c.stripeStatus),
+      );
+      if (
+        changingAccountOrMode &&
+        activeClinics.length > 0 &&
+        args.confirmReplace !== true
+      ) {
+        throw err(
+          `Atenção: ${activeClinics.length} clínica(s) têm assinatura viva na conta/modo atual (${activeClinics
+            .map((c) => c.name)
+            .join(", ")}). Trocar a chave não cancela nem apaga essas assinaturas, mas os próximos pagamentos delas continuam na conta antiga e a MS passa a cobrar novas assinaturas pela nova chave. Marque a confirmação abaixo e salve de novo se for isso mesmo.`,
+        );
+      }
+      await syncStripePlatform(db, key, account);
+      db.settings.stripeSecretKey = key;
+      db.settings.stripeKeyUpdatedAt = Date.now();
+      console.error(
+        "[MS Stripe] cobrança conectada em modo",
+        stripeModeOf(key),
+        "preço mensal",
+        brl(db.settings.monthlyPriceCents),
+      );
       return platformSettingsView(db);
+    },
+  },
+
+  // Checkout da clínica: cria a sessão de assinatura na Stripe e devolve
+  // a URL para o painel redirecionar. Sem Stripe conectada, aviso claro
+  // e nada quebra — a clínica em teste continua funcionando.
+  createCheckoutSession: {
+    async handler(db, args) {
+      const clinic = findClinic(db, reqId(args.clinicId, "clínica"));
+      if (clinic.lifetime === 1) {
+        throw err("Esta conta é vitalícia e não precisa de assinatura.");
+      }
+      const key = platformStripeKey(db);
+      if (!key || !db.settings.stripeProductId) {
+        throw err("A cobrança ainda não foi ativada. Fale com a equipe MS.");
+      }
+      if (
+        STRIPE_ACTIVE_STATUSES.includes(clinic.stripeStatus) &&
+        clinic.stripeSubscriptionId
+      ) {
+        throw err(
+          clinic.stripeStatus === "past_due"
+            ? "Sua assinatura está com pagamento atrasado. Fale com a equipe MS para regularizar."
+            : "Esta clínica já tem uma assinatura ativa na MS.",
+        );
+      }
+      // Garante que o checkout cobra o valor ATUAL do painel, mesmo se a
+      // criação do novo preço falhou quando o valor foi alterado.
+      const warning = await syncStripePriceAfterMonthlyChange(db);
+      if (warning || !db.settings.stripePriceId) {
+        throw err(
+          "Não foi possível preparar a cobrança agora. Tente de novo em instantes ou fale com a equipe MS.",
+        );
+      }
+      const params = {
+        mode: "subscription",
+        "line_items[0][price]": db.settings.stripePriceId,
+        "line_items[0][quantity]": 1,
+        client_reference_id: String(clinic.id),
+        "metadata[clinicId]": String(clinic.id),
+        "subscription_data[metadata][clinicId]": String(clinic.id),
+        success_url: `${MS_PUBLIC_URL}/?assinatura=sucesso`,
+        cancel_url: `${MS_PUBLIC_URL}/?assinatura=cancelada`,
+        locale: "pt-BR",
+      };
+      const sameModeCustomer =
+        clinic.stripeCustomerId &&
+        typeof clinic.stripeLivemode === "boolean" &&
+        clinic.stripeLivemode === (stripeModeOf(key) === "real");
+      if (sameModeCustomer) {
+        params.customer = clinic.stripeCustomerId;
+      } else if (clinic.email) {
+        params.customer_email = clinic.email;
+      }
+      const res = await stripeFetch(key, "/v1/checkout/sessions", {
+        method: "POST",
+        params,
+      });
+      if (!res.ok || !res.body || !res.body.url) {
+        throw err(
+          stripeErrorMessage(
+            res,
+            "Não foi possível abrir o pagamento agora. Tente de novo em instantes ou fale com a equipe MS.",
+          ),
+        );
+      }
+      console.error(
+        "[MS Stripe] checkout criado para a clínica",
+        clinic.id,
+        "modo",
+        stripeModeOf(key),
+      );
+      return { url: res.body.url };
     },
   },
 
@@ -1963,6 +2663,16 @@ async function handleAction(req, res) {
 
 module.exports = handleAction;
 module.exports.default = handleAction;
-// Internos compartilhados com api/kapso-webhook.js (mesmo banco e mesma
-// lógica da agente; sem duplicar código).
-module.exports._ms = { readDb, withDb, agentReply, sendKapsoText, digitsOnly, kapsoTokenForClinic };
+// Internos compartilhados com api/kapso-webhook.js e
+// api/stripe-webhook.js (mesmo banco e mesma lógica; sem duplicar código).
+module.exports._ms = {
+  readDb,
+  withDb,
+  agentReply,
+  sendKapsoText,
+  digitsOnly,
+  kapsoTokenForClinic,
+  platformStripeKey,
+  applyStripeEvent,
+  dispatch,
+};
